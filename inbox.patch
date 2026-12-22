@@ -1,0 +1,4025 @@
+diff --git a/apps/web/package.json b/apps/web/package.json
+index 065bca2282..5956f1446a 100644
+--- a/apps/web/package.json
++++ b/apps/web/package.json
+@@ -79,6 +79,7 @@
+     "tailwind-merge": "^3.4.0",
+     "tiff": "7.1.3",
+     "use-sync-external-store": "^1.6.0",
++    "vim-prose": "0.3.1",
+     "zustand": "^5.0.11"
+   },
+   "devDependencies": {
+diff --git a/apps/web/src/actionLog.browser.test.tsx b/apps/web/src/actionLog.browser.test.tsx
+new file mode 100644
+index 0000000000..a061365925
+--- /dev/null
++++ b/apps/web/src/actionLog.browser.test.tsx
+@@ -0,0 +1,36 @@
++import { expect, it } from "vite-plus/test";
++import { userEvent } from "vite-plus/test/browser";
++
++import { render } from "../test/render";
++import { readActionLog, startActionLog } from "./actionLog";
++
++it("records keys with their context and typing only as counts", async () => {
++  startActionLog();
++  const screen = await render(
++    <div>
++      <textarea aria-label="Notes" />
++      <button type="button" onClick={() => undefined}>
++        Go
++      </button>
++    </div>,
++  );
++  const field = screen.container.querySelector("textarea")!;
++  field.focus();
++  await userEvent.keyboard("secret{Backspace}");
++  field.blur();
++  await userEvent.keyboard("{Escape}");
++  await userEvent.click(screen.container.querySelector("button")!);
++  await expect
++    .poll(() => readActionLog().map((event) => event.kind))
++    .toEqual(expect.arrayContaining(["type", "key", "click"]));
++  const log = readActionLog();
++  expect(log.find((event) => event.kind === "type")).toMatchObject({
++    ctx: "input:textarea | Notes",
++    chars: 6,
++    deletes: 1,
++  });
++  expect(log.find((event) => event.kind === "key")).toMatchObject({ key: "Escape", ctx: "page" });
++  expect(log.find((event) => event.kind === "click")).toMatchObject({ el: "button | Go" });
++  expect(JSON.stringify(log)).not.toContain("secret");
++  screen.unmount();
++});
+diff --git a/apps/web/src/actionLog.ts b/apps/web/src/actionLog.ts
+new file mode 100644
+index 0000000000..5efc7e188a
+--- /dev/null
++++ b/apps/web/src/actionLog.ts
+@@ -0,0 +1,280 @@
++import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
++import * as Schema from "effect/Schema";
++
++import { readLocalStorageValue, writeLocalStorageValue } from "./hooks/useLocalStorage";
++import { appAtomRegistry } from "./rpc/atomRegistry";
++import { readProjects } from "./state/entities";
++import { projectEnvironment } from "./state/projects";
++
++/**
++ * A local log of what you do in the app — keys with the mode they were pressed in, clicks,
++ * scrolling and thread changes — to find slow paths later. Typed text is never recorded, only
++ * how many characters went where. It is kept per day in this browser's storage and mirrored to
++ * `~/.t3/scratch/.t3-action-log/<day>.jsonl` (the "No project" folder) so it can be read there.
++ */
++
++const ENABLED_KEY = "t3code:actionLog:enabled";
++const DAY_KEY_PREFIX = "t3code:actionLog:";
++const LOG_FOLDER = ".t3-action-log";
++const MAX_EVENTS_PER_DAY = 20000;
++const FLUSH_DELAY_MS = 4000;
++const SCROLL_BURST_MS = 800;
++
++type ActionEvent = Record<string, string | number | boolean | undefined> & {
++  readonly t: number;
++  readonly kind: string;
++};
++
++let events: ActionEvent[] = [];
++let day = "";
++let flushTimer: number | null = null;
++let typing: { context: string; chars: number; deletes: number; since: number } | null = null;
++let scroll: { region: string; dy: number; since: number; last: number } | null = null;
++let lastPath = "";
++let started = false;
++
++export function isActionLogEnabled(): boolean {
++  return readLocalStorageValue(ENABLED_KEY, true, Schema.Boolean);
++}
++
++export function setActionLogEnabled(enabled: boolean): void {
++  writeLocalStorageValue(ENABLED_KEY, enabled, true, Schema.Boolean);
++}
++
++function today(): string {
++  const now = new Date();
++  const pad = (value: number) => String(value).padStart(2, "0");
++  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
++}
++
++function loadDay(): void {
++  const current = today();
++  if (current === day) return;
++  day = current;
++  try {
++    const stored = window.localStorage.getItem(DAY_KEY_PREFIX + day);
++    events = stored ? (JSON.parse(stored) as ActionEvent[]) : [];
++  } catch {
++    events = [];
++  }
++}
++
++function record(event: Omit<ActionEvent, "t">): void {
++  if (!isActionLogEnabled()) return;
++  loadDay();
++  checkRoute();
++  events.push({ t: Date.now(), ...event } as ActionEvent);
++  if (events.length > MAX_EVENTS_PER_DAY) events = events.slice(-MAX_EVENTS_PER_DAY);
++  scheduleFlush();
++}
++
++function scheduleFlush(): void {
++  if (flushTimer !== null) return;
++  flushTimer = window.setTimeout(() => {
++    flushTimer = null;
++    void flush();
++  }, FLUSH_DELAY_MS);
++}
++
++async function flush(): Promise<void> {
++  endTyping();
++  endScroll();
++  try {
++    window.localStorage.setItem(DAY_KEY_PREFIX + day, JSON.stringify(events));
++  } catch {
++    // Storage full: the file below still gets the day.
++  }
++  const scratch = readProjects().find((project) =>
++    project.workspaceRoot.replace(/\/+$/, "").endsWith("/.t3/scratch"),
++  );
++  if (!scratch) return;
++  await runAtomCommand(appAtomRegistry, projectEnvironment.writeFile, {
++    environmentId: scratch.environmentId,
++    input: {
++      cwd: scratch.workspaceRoot,
++      relativePath: `${LOG_FOLDER}/${day}.jsonl`,
++      contents: `${events.map((event) => JSON.stringify(event)).join("\n")}\n`,
++    },
++  });
++}
++
++// ── Where you are when you press something ──
++
++function describe(element: Element | null): string | undefined {
++  if (!element) return undefined;
++  const interactive =
++    element.closest(
++      'button, a[href], input, textarea, select, summary, [role], [data-testid], [contenteditable="true"]',
++    ) ?? element;
++  const testId = interactive.closest("[data-testid]")?.getAttribute("data-testid");
++  const label =
++    interactive.getAttribute("aria-label") ??
++    interactive.getAttribute("title") ??
++    interactive.getAttribute("placeholder") ??
++    (interactive.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 40);
++  const role = interactive.getAttribute("role") ?? interactive.tagName.toLowerCase();
++  return [role, testId, label].filter(Boolean).join(" | ");
++}
++
++function region(element: Element | null): string {
++  if (!element) return "none";
++  if (element.closest("[data-citation-comment-editor]")) return "citation-comment";
++  if (element.closest("[data-annotate-comment]")) return "file-comment";
++  if (element.closest('[data-testid="composer-editor"]')) return "composer";
++  if (element.closest("[data-inbox-key], [data-inbox-root]")) return "inbox";
++  if (element.closest('[role="dialog"]')) return "dialog";
++  if (element.closest('[role="menu"], [role="listbox"]')) return "menu";
++  if (element.closest("[data-annotate-root]")) return "file-panel";
++  if (element.closest("[data-assistant-citation-viewport]")) return "thread";
++  if (element.closest("aside, nav")) return "sidebar";
++  if (element.closest("header")) return "header";
++  return element.closest("[data-testid]")?.getAttribute("data-testid") ?? "page";
++}
++
++function context(target: Element | null): string {
++  const doc = target?.ownerDocument ?? document;
++  const active = doc.activeElement;
++  const focus = target instanceof Element && target !== doc.body ? target : active;
++  const where = region(focus instanceof Element ? focus : null);
++  if (where === "composer") {
++    const mode = focus?.closest("[data-vim-mode]")?.getAttribute("data-vim-mode");
++    return `composer:${mode ?? "insert"}`;
++  }
++  if (where !== "page" && where !== "thread" && where !== "none") return where;
++  if (focus instanceof HTMLElement && focus.matches("input, textarea, [contenteditable='true']"))
++    return `input:${describe(focus) ?? ""}`;
++  // Modes with no focused field, read from what they render.
++  if (doc.querySelector("[data-link-hints]")) return "hints";
++  const mode = doc.querySelector("[data-annotate-mode]")?.getAttribute("data-annotate-mode");
++  if (mode) return `cursor:${mode}`;
++  if (doc.querySelector("[data-inbox-root]")) return "inbox";
++  return where;
++}
++
++const isTypingContext = (ctx: string) =>
++  ctx === "composer:insert" ||
++  ctx === "citation-comment" ||
++  ctx === "file-comment" ||
++  ctx.startsWith("input:");
++
++function endTyping(): void {
++  if (!typing) return;
++  const { context: ctx, chars, deletes, since } = typing;
++  typing = null;
++  events.push({ t: since, kind: "type", ctx, chars, deletes, ms: Date.now() - since });
++}
++
++function endScroll(): void {
++  if (!scroll) return;
++  const { region: where, dy, since, last } = scroll;
++  scroll = null;
++  events.push({ t: since, kind: "scroll", where, dy: Math.round(dy), ms: last - since });
++}
++
++function keyName(event: KeyboardEvent): string {
++  const mods = `${event.ctrlKey ? "⌃" : ""}${event.altKey ? "⌥" : ""}${event.metaKey ? "⌘" : ""}`;
++  const key = event.key === " " ? "Space" : event.key;
++  const shift = event.shiftKey && key.length > 1 ? "⇧" : "";
++  return `${mods}${shift}${key}`;
++}
++
++function onKeyDown(event: KeyboardEvent): void {
++  if (!isActionLogEnabled() || event.isComposing || event.repeat) return;
++  if (["Shift", "Control", "Alt", "Meta", "CapsLock"].includes(event.key)) return;
++  const target = event.target instanceof Element ? event.target : null;
++  const ctx = context(target);
++  const plain = !event.ctrlKey && !event.metaKey && !event.altKey;
++  if (isTypingContext(ctx) && plain && (event.key.length === 1 || event.key === "Backspace")) {
++    if (typing && typing.context !== ctx) endTyping();
++    loadDay();
++    typing ??= { context: ctx, chars: 0, deletes: 0, since: Date.now() };
++    if (event.key === "Backspace") typing.deletes += 1;
++    else typing.chars += 1;
++    scheduleFlush();
++    return;
++  }
++  endTyping();
++  endScroll();
++  const key = keyName(event);
++  // After every handler has run: whether something took the key and where you ended up.
++  window.setTimeout(() => {
++    const after = context(document.activeElement);
++    record({
++      kind: "key",
++      key,
++      ctx,
++      handled: event.defaultPrevented,
++      ...(after !== ctx ? { to: after } : {}),
++    });
++  }, 0);
++}
++
++function onPointerDown(event: PointerEvent): void {
++  if (!isActionLogEnabled()) return;
++  endTyping();
++  endScroll();
++  const target = event.target instanceof Element ? event.target : null;
++  const ctx = context(document.activeElement);
++  window.setTimeout(() => {
++    record({
++      kind: event.button === 2 ? "rightclick" : "click",
++      where: region(target),
++      el: describe(target),
++      ctx,
++    });
++  }, 0);
++}
++
++function onWheel(event: WheelEvent): void {
++  if (!isActionLogEnabled()) return;
++  const where = region(event.target instanceof Element ? event.target : null);
++  const now = Date.now();
++  if (scroll && (scroll.region !== where || now - scroll.last > SCROLL_BURST_MS)) endScroll();
++  loadDay();
++  scroll ??= { region: where, dy: 0, since: now, last: now };
++  scroll.dy += event.deltaY;
++  scroll.last = now;
++  scheduleFlush();
++}
++
++function checkRoute(): void {
++  const path = window.location.pathname + window.location.hash;
++  if (path === lastPath) return;
++  const from = lastPath;
++  lastPath = path;
++  if (from) events.push({ t: Date.now(), kind: "route", path });
++}
++
++/**
++ * Starts recording. Called before the app's own listeners so a key every handler later swallows
++ * (stopImmediatePropagation) is still seen; the outcome is read once they have all run.
++ */
++export function startActionLog(): void {
++  if (started || typeof window === "undefined") return;
++  started = true;
++  lastPath = window.location.pathname + window.location.hash;
++  window.addEventListener("keydown", onKeyDown, true);
++  window.addEventListener("pointerdown", onPointerDown, true);
++  window.addEventListener("wheel", onWheel, { capture: true, passive: true });
++  window.setInterval(() => {
++    if (!isActionLogEnabled()) return;
++    loadDay();
++    const before = lastPath;
++    checkRoute();
++    if (before !== lastPath) scheduleFlush();
++  }, 1000);
++  window.addEventListener("pagehide", () => void flush());
++}
++
++/** Today's events so far, typing and scrolling bursts included. */
++export function readActionLog(): readonly ActionEvent[] {
++  loadDay();
++  endTyping();
++  endScroll();
++  return events;
++}
++
++/** Marks a moment by name, for flows that keys and clicks alone do not show. */
++export function recordAction(name: string, detail?: Record<string, string | number | boolean>) {
++  record({ kind: "action", name, ...detail });
++}
+diff --git a/apps/web/src/advanceToNextThread.ts b/apps/web/src/advanceToNextThread.ts
+index a7622b8ce7..2f2dfb1e41 100644
+--- a/apps/web/src/advanceToNextThread.ts
++++ b/apps/web/src/advanceToNextThread.ts
+@@ -1,9 +1,10 @@
+ import type { ScopedThreadRef } from "@t3tools/contracts";
+ 
+ /** Snapshots the thread after `threadRef` in the list; the returned function navigates there. */
+-type PlanAdvanceToNextThread = (threadRef: ScopedThreadRef) => () => void;
++type PlanAdvanceToNextThread = (threadRef: ScopedThreadRef) => (() => void) | null;
+ 
+ let registeredPlanner: PlanAdvanceToNextThread | null = null;
++let inboxPlanner: PlanAdvanceToNextThread | null = null;
+ 
+ export function registerAdvanceToNextThread(planner: PlanAdvanceToNextThread): () => void {
+   registeredPlanner = planner;
+@@ -12,7 +13,15 @@ export function registerAdvanceToNextThread(planner: PlanAdvanceToNextThread): (
+   };
+ }
+ 
+-/** Null means no sidebar is mounted to supply the list order. */
++/** The inbox's queue wins over the sidebar's order; it returns null when the queue is empty. */
++export function registerInboxAdvance(planner: PlanAdvanceToNextThread): () => void {
++  inboxPlanner = planner;
++  return () => {
++    if (inboxPlanner === planner) inboxPlanner = null;
++  };
++}
++
++/** Null means neither the inbox nor a mounted sidebar has a next thread. */
+ export function planAdvanceToNextThread(threadRef: ScopedThreadRef): (() => void) | null {
+-  return registeredPlanner?.(threadRef) ?? null;
++  return inboxPlanner?.(threadRef) ?? registeredPlanner?.(threadRef) ?? null;
+ }
+diff --git a/apps/web/src/components/AppSidebarLayout.tsx b/apps/web/src/components/AppSidebarLayout.tsx
+index a1431069fb..8e58128155 100644
+--- a/apps/web/src/components/AppSidebarLayout.tsx
++++ b/apps/web/src/components/AppSidebarLayout.tsx
+@@ -1,4 +1,5 @@
+ import { useAtomValue } from "@effect/atom-react";
++import { AnnotateMode } from "./annotate/AnnotateMode";
+ import { useGT } from "gt-react";
+ import * as Schema from "effect/Schema";
+ import {
+@@ -42,6 +43,9 @@ import {
+ import { BackgroundThreadAnnouncer } from "./BackgroundThreadAnnouncer";
+ import { HistorySwipeNavigation } from "./HistorySwipeNavigation";
+ import { RecentThreadSwitcher } from "./recentThreads/RecentThreadSwitcher";
++import { InboxOverlay } from "./inbox/InboxOverlay";
++import { ThreadNormalMode } from "./vim/ThreadNormalMode";
++import { ShortcutsHelp } from "./vim/ShortcutsHelp";
+ import ThreadSidebar from "./Sidebar";
+ import { SidebarBrandWidthProbe } from "./sidebar/SidebarChrome";
+ import { isAppModalPage } from "./sidebar/mainAppLocation";
+@@ -513,6 +517,10 @@ export function AppSidebarLayout({
+         {children}
+         <BackgroundThreadAnnouncer />
+         <RecentThreadSwitcher />
++        <InboxOverlay />
++        <ThreadNormalMode />
++        <ShortcutsHelp />
++        <AnnotateMode />
+         <SidebarControl showSidebar={showSidebar} />
+         {isElectron ? <HistorySwipeNavigation /> : null}
+       </SidebarProvider>
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index b44df176c3..4831206e02 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -1,3 +1,5 @@
++import { registerThreadVimNavigation } from "./vim/threadNavigation";
++import { registerThreadCiteSink } from "./annotate/annotateTargets";
+ import {
+   composerRequiresModifier,
+   composerShortcutEmpty,
+@@ -855,8 +857,10 @@ export default function ChatView(props: ChatViewProps) {
+   const citeAssistantText = (
+     citation: AssistantCitation,
+     sourceAnchor: AssistantCitationSourceAnchor,
++    options?: { readonly editComment?: boolean },
+   ) => {
+-    const inserted = composerRef.current?.citeAssistantText(citation, sourceAnchor) ?? false;
++    const inserted =
++      composerRef.current?.citeAssistantText(citation, sourceAnchor, options) ?? false;
+     if (!inserted) {
+       toastManager.add({
+         type: "warning",
+@@ -867,6 +871,11 @@ export default function ChatView(props: ChatViewProps) {
+     return inserted;
+   };
+   const citeAssistantTextStable = useStableCallback(citeAssistantText);
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- lends the main composer to keyboard annotate mode
++  useEffect(() => {
++    if (embedded) return;
++    return registerThreadCiteSink(citeAssistantTextStable);
++  }, [embedded, citeAssistantTextStable]);
+   const replyToResponseStable = useStableCallback((response: ResponseContextRecord) => {
+     const accepted = composerRef.current?.replyToResponse(response) ?? false;
+     if (!accepted) {
+@@ -2648,6 +2657,7 @@ export default function ChatView(props: ChatViewProps) {
+     onComposerPageScrollKeyDownStable,
+     onComposerPageScrollKeyUpStable,
+     onComposerPageScrollReleaseStable,
++    scrollTimelineByStable,
+     scrollToEnd,
+     onTimelineAnchorReadyStable,
+     onTimelineAnchorSizeChangedStable,
+@@ -2672,6 +2682,16 @@ export default function ChatView(props: ChatViewProps) {
+     setTimelineAnchor,
+   });
+ 
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- lends the main timeline to vim Normal mode
++  useEffect(() => {
++    if (embedded) return;
++    return registerThreadVimNavigation({
++      scrollBy: scrollTimelineByStable,
++      boundary: (key) => onComposerPageScrollKeyDownStable(key, false),
++      focusComposer: focusComposerStable,
++    });
++  }, [embedded, scrollTimelineByStable, onComposerPageScrollKeyDownStable, focusComposerStable]);
++
+   useFocusComposerOnThreadOpen(
+     activeThreadRef,
+     workspaceLayoutElement,
+diff --git a/apps/web/src/components/ComposerPromptEditorTiptap.input.browser.test.tsx b/apps/web/src/components/ComposerPromptEditorTiptap.input.browser.test.tsx
+index 33bc0dbea6..4f9be6b44a 100644
+--- a/apps/web/src/components/ComposerPromptEditorTiptap.input.browser.test.tsx
++++ b/apps/web/src/components/ComposerPromptEditorTiptap.input.browser.test.tsx
+@@ -35,6 +35,12 @@ import {
+   type ComposerPromptEditorProps,
+ } from "./ComposerPromptEditorTiptap";
+ 
++// These cover the plain composer; vim in the composer has its own tests.
++vi.mock(import("./vim/composerVim"), async (original) => ({
++  ...(await original()),
++  isComposerVimEnabled: () => false,
++}));
++
+ vi.mock(import("../state/server"), async (original) => {
+   const { Atom } = await import("effect/reactivity");
+   const { compileResolvedKeybindingsConfig, DEFAULT_KEYBINDINGS } =
+diff --git a/apps/web/src/components/ComposerPromptEditorTiptap.tsx b/apps/web/src/components/ComposerPromptEditorTiptap.tsx
+index faa597f3e3..8da8db5dd0 100644
+--- a/apps/web/src/components/ComposerPromptEditorTiptap.tsx
++++ b/apps/web/src/components/ComposerPromptEditorTiptap.tsx
+@@ -17,6 +17,7 @@ import {
+ import { ReactNodeViewRenderer, NodeViewWrapper, type NodeViewProps } from "@tiptap/react";
+ import { Paragraph } from "@tiptap/extension-paragraph";
+ import StarterKit from "@tiptap/starter-kit";
++import { ComposerVimExtension, isComposerVimEnabled } from "./vim/composerVim";
+ import { useGT } from "gt-react";
+ import { newlineInCode, splitBlockKeepMarks } from "@tiptap/pm/commands";
+ import { closeHistory, isHistoryTransaction } from "@tiptap/pm/history";
+@@ -1347,6 +1348,8 @@ function createComposerExtensions(richText: boolean) {
+           }),
+         ]
+       : []),
++    // Last, so suggestion popups and keymaps see Esc and Enter before vim does.
++    ...(isComposerVimEnabled() ? [ComposerVimExtension] : []),
+   ];
+ }
+ 
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index 00df0acc59..2bbdc7913b 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -144,6 +144,7 @@ import { useProjectPin } from "../hooks/useProjectGroupUpdate";
+ import { useSidebarProjectGroups } from "../hooks/useSidebarProjectGroups";
+ import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
+ import { registerAdvanceToNextThread } from "../advanceToNextThread";
++import { registerThreadActionsMenu } from "../threadActionsMenu";
+ import { registerSettleAndAdvance, registerSnoozeAndAdvance } from "../settleAndAdvance";
+ import { resolveThreadActionProjectRef, startNewThreadFromContext } from "../lib/chatThreadActions";
+ import { useClientSettings } from "../hooks/useSettings";
+@@ -3609,6 +3610,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     (threadRef: ScopedThreadRef, position: { x: number; y: number }, source: ContextMenuSource) =>
+       handleThreadContextMenu(threadRef, position, source, true),
+   );
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- lets the inbox open this sidebar's thread menu
++  useEffect(
++    () => registerThreadActionsMenu(handleSearchResultContextMenu),
++    [handleSearchResultContextMenu],
++  );
+ 
+   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to window keydown for thread navigation shortcuts using the current thread list
+   useEffect(() => {
+diff --git a/apps/web/src/components/annotate/AnnotateMode.browser.test.tsx b/apps/web/src/components/annotate/AnnotateMode.browser.test.tsx
+new file mode 100644
+index 0000000000..a255d0cb32
+--- /dev/null
++++ b/apps/web/src/components/annotate/AnnotateMode.browser.test.tsx
+@@ -0,0 +1,139 @@
++import type { ReactNode } from "react";
++import { expect, it, onTestFinished } from "vite-plus/test";
++import { userEvent } from "vite-plus/test/browser";
++
++import { act, render } from "../../../test/render";
++import "../../index.css";
++import { AnnotateMode, enterAnnotateMode, exitAnnotateMode } from "./AnnotateMode";
++import { registerThreadCiteSink } from "./annotateTargets";
++import { FileAnnotateRoot } from "./FileAnnotateRoot";
++
++/** The markup a markdown reply or file renders: the cursor reads only the DOM. */
++function Rendered(props: { readonly onOpen?: () => void }): ReactNode {
++  return (
++    <div style={{ width: 480, fontSize: 16, lineHeight: "24px" }}>
++      <h1>Plan</h1>
++      <p>
++        Intro{" "}
++        <a
++          href="/notes.md"
++          onClick={(event) => {
++            event.preventDefault();
++            props.onOpen?.();
++          }}
++        >
++          notes.md
++        </a>{" "}
++        here.
++      </p>
++      <table>
++        <thead>
++          <tr>
++            <th>Step</th>
++            <th>Result</th>
++          </tr>
++        </thead>
++        <tbody>
++          <tr>
++            <td>Read</td>
++            <td>one file</td>
++          </tr>
++          <tr>
++            <td>Edit</td>
++            <td>twelve passed</td>
++          </tr>
++        </tbody>
++      </table>
++      <p>Outro.</p>
++    </div>
++  );
++}
++
++const MARKDOWN =
++  "# Plan\n\nIntro [notes.md](notes.md) here.\n\n| Step | Result |\n| --- | --- |\n| Read | one file |\n| Edit | twelve passed |\n\nOutro.\n";
++
++function highlighted(name: string): string | null {
++  const highlight = CSS.highlights.get(name);
++  const [range] = highlight ? [...highlight] : [];
++  return range ? range.toString() : null;
++}
++const cursorChar = () => highlighted("t3-annotate-cursor");
++
++it("moves like nvim over a reply, opens links and cites in one step", async () => {
++  const cited: Array<{ text: string; comment?: string | undefined; edit: boolean }> = [];
++  const opened: string[] = [];
++  const unregister = registerThreadCiteSink((citation, _anchor, options) => {
++    cited.push({ text: citation.text, comment: citation.comment, edit: !!options?.editComment });
++    return true;
++  });
++  onTestFinished(() => {
++    unregister();
++    exitAnnotateMode();
++  });
++  await using _screen = await render(
++    <div data-assistant-citation-viewport="">
++      <div
++        data-assistant-citation-source="m1"
++        data-assistant-citation-environment="env"
++        data-assistant-citation-thread="thread"
++      >
++        <Rendered onOpen={() => opened.push("notes.md")} />
++      </div>
++      <AnnotateMode />
++    </div>,
++  );
++  expect(await act(() => enterAnnotateMode("thread"))).toBe(true);
++  expect(cursorChar()).toBe("P");
++
++  // w crosses into the next paragraph; e goes to the end of the word.
++  await userEvent.keyboard("we");
++  expect(cursorChar()).toBe("o");
++
++  // A selection by character, then a deletion request: cited as is, no popover.
++  await userEvent.keyboard("vbd");
++  expect(cited.at(-1)).toEqual({ text: "Intro", comment: "Delete this.", edit: false });
++  expect(highlighted("t3-annotate-selection")).toBeNull();
++
++  // c without a selection: the whole paragraph, straight into T3's comment popover.
++  await userEvent.keyboard("c");
++  expect(cited.at(-1)).toEqual({ text: "Intro notes.md here.", comment: undefined, edit: true });
++
++  // ]f lands on the link and ↵ opens it.
++  await userEvent.keyboard("]f");
++  expect(cursorChar()).toBe("n");
++  await userEvent.keyboard("{Enter}");
++  expect(opened).toEqual(["notes.md"]);
++
++  // j goes down a visual line: into the table's header row.
++  await userEvent.keyboard("0j");
++  expect(cursorChar()).toBe("S");
++  await userEvent.keyboard("j");
++  expect(cursorChar()).toBe("R");
++});
++
++it("comments on whole table rows and single cells of a file, mapped to its lines", async () => {
++  const comments: Array<{ rangeLabel: string; text: string }> = [];
++  onTestFinished(() => exitAnnotateMode());
++  await using _screen = await render(
++    <div>
++      <FileAnnotateRoot
++        relativePath="PLAN.md"
++        contents={MARKDOWN}
++        onComment={(comment) => comments.push(comment)}
++      >
++        <Rendered />
++      </FileAnnotateRoot>
++      <AnnotateMode />
++    </div>,
++  );
++  expect(await act(() => enterAnnotateMode("panel"))).toBe(true);
++  await userEvent.keyboard("}}");
++  expect(cursorChar()).toBe("S");
++  await userEvent.keyboard("Vjjcwhole{Enter}");
++  expect(cursorChar()).toBe("E");
++  await userEvent.keyboard("kccell{Enter}");
++  expect(comments).toEqual([
++    expect.objectContaining({ rangeLabel: "L5 to L8", text: "whole" }),
++    expect.objectContaining({ rangeLabel: "L7", text: "cell" }),
++  ]);
++});
+diff --git a/apps/web/src/components/annotate/AnnotateMode.tsx b/apps/web/src/components/annotate/AnnotateMode.tsx
+new file mode 100644
+index 0000000000..53fa93841a
+--- /dev/null
++++ b/apps/web/src/components/annotate/AnnotateMode.tsx
+@@ -0,0 +1,884 @@
++import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts";
++import { useGT } from "gt-react";
++import { useState, useSyncExternalStore } from "react";
++
++import { recordAction } from "../../actionLog";
++import { captureAssistantTextSelection } from "../../lib/assistantTextSelection";
++import { buildFileReviewComment } from "../../reviewCommentContext";
++import { registerCommands } from "../../shortcuts/dispatcher";
++import { ESCAPE_LAYER_SELECTOR } from "../chat/composerFocusRedirect";
++import { Kbd, KbdGroup } from "../ui/kbd";
++import { enterLinkHints, HINTABLE_SELECTOR, openLink } from "../vim/linkHints";
++import { isShortcutsHelpOpen, setShortcutsHelpOpen } from "../vim/ShortcutsHelp";
++import { openInbox, readThreadVimNavigation } from "../vim/threadNavigation";
++import {
++  blockJump,
++  blockOfNode,
++  blockSpanRange,
++  charAt,
++  charRect,
++  type CursorPos,
++  lineEdge,
++  lineMove,
++  locateSourceLines,
++  posAtOrAfter,
++  posRange,
++  rangeText,
++  scrollParent,
++  stepPos,
++  textStream,
++  type TextStream,
++  visiblePos,
++  wordBack,
++  wordEnd,
++  wordForward,
++} from "./annotate.logic";
++import { readFileAnnotateTarget, readThreadCiteSink } from "./annotateTargets";
++
++export type AnnotateTarget = "thread" | "panel";
++
++type Visual = { readonly kind: "char" | "line"; readonly anchor: CursorPos };
++
++interface Mark {
++  readonly kind: "comment" | "delete";
++  readonly range: Range;
++}
++
++interface AnnotateState {
++  readonly active: boolean;
++  readonly target: AnnotateTarget;
++  readonly cursor: CursorPos | null;
++  /** The column `j`/`k` aim for, kept across short lines as in vim. */
++  readonly goalX: number | null;
++  /** A link the cursor was sent to (`f`, `]f`); ↵ opens it. */
++  readonly link: HTMLElement | null;
++  readonly visual: Visual | null;
++  /** The file panel's comment box: the range it is about and whether it covers whole blocks. */
++  readonly draft: { readonly range: Range; readonly whole: boolean } | null;
++  readonly marks: readonly Mark[];
++  readonly status: "added" | "failed" | null;
++}
++
++const INACTIVE: AnnotateState = {
++  active: false,
++  target: "thread",
++  cursor: null,
++  goalX: null,
++  link: null,
++  visual: null,
++  draft: null,
++  marks: [],
++  status: null,
++};
++
++const HIGHLIGHT_CURSOR = "t3-annotate-cursor";
++const HIGHLIGHT_SELECTION = "t3-annotate-selection";
++const HIGHLIGHT_COMMENT = "t3-annotate-comment";
++const HIGHLIGHT_DELETE = "t3-annotate-delete";
++const LINK_ATTRIBUTE = "data-annotate-link";
++const COMMENT_BOX_SELECTOR = "[data-annotate-comment]";
++const CITATION_EDITOR_SELECTOR = '[data-citation-comment-editor="true"]';
++const CHORD_TIMEOUT_MS = 800;
++const SCROLL_MARGIN_PX = 56;
++const SCROLL_STEP_PX = 64;
++
++let state: AnnotateState = INACTIVE;
++const listeners = new Set<() => void>();
++let releaseKeys: (() => void) | null = null;
++let pending: { key: "g" | "]" | "[" | "w"; at: number } | null = null;
++let commentSeq = 0;
++/** Where the cursor was when Normal mode last ended, to come back to the same place. */
++let lastCursor: { target: AnnotateTarget; pos: CursorPos } | null = null;
++/** T3's comment popover is open for a citation we made; focus it hands back is not "typing". */
++let awaitingCitation = false;
++let scrollFrame = 0;
++
++function setState(patch: Partial<AnnotateState>) {
++  state = { ...state, ...patch };
++  paint();
++  for (const listener of listeners) listener();
++}
++
++const subscribe = (listener: () => void) => {
++  listeners.add(listener);
++  return () => listeners.delete(listener);
++};
++const getSnapshot = () => state;
++
++export function isAnnotateModeActive(): boolean {
++  return state.active;
++}
++
++function threadViewport(): HTMLElement | null {
++  return (
++    [...document.querySelectorAll<HTMLElement>("[data-assistant-citation-viewport]")].find(
++      (viewport) => !viewport.closest("[data-side-chat-pane]"),
++    ) ?? null
++  );
++}
++
++function scopesFor(target: AnnotateTarget): Element[] {
++  if (target === "panel") {
++    const file = readFileAnnotateTarget();
++    return file ? [file.root] : [];
++  }
++  const viewport = threadViewport();
++  return viewport ? [...viewport.querySelectorAll("[data-assistant-citation-source]")] : [];
++}
++
++function scopes() {
++  return scopesFor(state.target);
++}
++
++function viewBounds(stream: TextStream): { top: number; bottom: number } {
++  const first = stream.nodes[0]?.parentElement;
++  const scroller = first ? scrollParent(first) : null;
++  const rect = scroller?.getBoundingClientRect();
++  return {
++    top: Math.max(rect?.top ?? 0, 0) + 4,
++    bottom: Math.min(rect?.bottom ?? window.innerHeight, window.innerHeight) - 4,
++  };
++}
++
++function firstVisible(stream: TextStream, fromEnd = false): CursorPos | null {
++  const { top, bottom } = viewBounds(stream);
++  return visiblePos(stream, top, bottom, fromEnd) ?? null;
++}
++
++// ── Painting: CSS Custom Highlights, so React's DOM is left alone. ──
++
++function paint() {
++  for (const element of document.querySelectorAll(`[${LINK_ATTRIBUTE}]`)) {
++    if (element !== state.link || !state.active) element.removeAttribute(LINK_ATTRIBUTE);
++  }
++  const registry = typeof CSS !== "undefined" ? CSS.highlights : undefined;
++  if (!registry) return;
++  for (const name of [HIGHLIGHT_CURSOR, HIGHLIGHT_SELECTION, HIGHLIGHT_COMMENT, HIGHLIGHT_DELETE])
++    registry.delete(name);
++  if (!state.active) return;
++  state.link?.setAttribute(LINK_ATTRIBUTE, "");
++  const { cursor } = state;
++  if (cursor?.node.isConnected) {
++    const block = new Highlight(posRange(cursor, cursor));
++    block.priority = 2;
++    registry.set(HIGHLIGHT_CURSOR, block);
++  }
++  const selection = selectionRange() ?? state.draft?.range;
++  if (selection && (state.visual || state.draft)) {
++    registry.set(HIGHLIGHT_SELECTION, new Highlight(selection));
++  }
++  const comments = state.marks.filter((mark) => mark.kind === "comment").map((mark) => mark.range);
++  const deletions = state.marks.filter((mark) => mark.kind === "delete").map((mark) => mark.range);
++  if (comments.length > 0) registry.set(HIGHLIGHT_COMMENT, new Highlight(...comments));
++  if (deletions.length > 0) registry.set(HIGHLIGHT_DELETE, new Highlight(...deletions));
++}
++
++// ── Entering and leaving ──
++
++function onFocusIn(event: FocusEvent) {
++  const target = event.target instanceof Element ? event.target : null;
++  if (!target || target.closest(COMMENT_BOX_SELECTOR) || target.closest(CITATION_EDITOR_SELECTOR))
++    return;
++  if (!target.matches("input, textarea, [contenteditable='true'], [role='textbox']")) return;
++  if (awaitingCitation && !document.querySelector(CITATION_EDITOR_SELECTOR)) {
++    // Closing T3's comment popover hands focus to the composer; stay in Normal mode.
++    awaitingCitation = false;
++    (target as HTMLElement).blur();
++    return;
++  }
++  // Clicking into the composer or any other field means Insert.
++  exitAnnotateMode();
++}
++
++/** Keeps the cursor on screen when the view scrolls under it (wheel, ⌃D/⌃U, the agent). */
++function onScroll() {
++  if (scrollFrame) return;
++  scrollFrame = requestAnimationFrame(() => {
++    scrollFrame = 0;
++    if (!state.active || state.draft) return;
++    const stream = textStream(scopes());
++    const { cursor } = state;
++    const rect = cursor?.node.isConnected ? charRect(cursor) : null;
++    const { top, bottom } = viewBounds(stream);
++    if (rect && rect.bottom > top && rect.top < bottom) return;
++    const below = rect !== null && rect.top >= bottom;
++    const next = firstVisible(stream, below);
++    if (next) setState({ cursor: next, goalX: null, link: null });
++  });
++}
++
++/** A mouse click puts the cursor where you clicked (not ↵ or hints opening a link). */
++function onClick(event: MouseEvent) {
++  if (!state.active || event.detail === 0) return;
++  const caret = document.caretRangeFromPoint?.(event.clientX, event.clientY);
++  const node = caret?.startContainer;
++  if (!(node instanceof Text)) return;
++  const stream = textStream(scopes());
++  if (!stream.index.has(node)) return;
++  const offset = Math.min(caret!.startOffset, node.length - 1);
++  setState({ cursor: { node, offset }, goalX: null, link: null, status: null });
++}
++
++/**
++ * Normal mode on the thread's replies or the right panel's rendered file: an nvim cursor that
++ * moves by character, word and line, scrolls the view with it, and selects, comments and opens.
++ */
++export function enterAnnotateMode(target: AnnotateTarget): boolean {
++  if (state.active && state.target === target) return true;
++  if (target === "thread" && readThreadCiteSink() === null) return false;
++  const stream = textStream(scopesFor(target));
++  const remembered =
++    lastCursor?.target === target && stream.index.has(lastCursor.pos.node) ? lastCursor.pos : null;
++  const rememberedRect = remembered ? charRect(remembered) : null;
++  const { top, bottom } = viewBounds(stream);
++  const cursor =
++    remembered && rememberedRect && rememberedRect.bottom > top && rememberedRect.top < bottom
++      ? remembered
++      : firstVisible(stream);
++  if (cursor === null) return false;
++  if (state.active) leave();
++  (document.activeElement as HTMLElement | null)?.blur?.();
++  releaseKeys = registerCommands({}, { capture: true, onKeyDown: handleAnnotateKey });
++  document.addEventListener("focusin", onFocusIn, true);
++  document.addEventListener("scroll", onScroll, true);
++  document.addEventListener("click", onClick, true);
++  setState({ ...INACTIVE, active: true, target, cursor });
++  return true;
++}
++
++function leave() {
++  if (state.cursor) lastCursor = { target: state.target, pos: state.cursor };
++  releaseKeys?.();
++  releaseKeys = null;
++  document.removeEventListener("focusin", onFocusIn, true);
++  document.removeEventListener("scroll", onScroll, true);
++  document.removeEventListener("click", onClick, true);
++  cancelAnimationFrame(scrollFrame);
++  scrollFrame = 0;
++  pending = null;
++  awaitingCitation = false;
++}
++
++export function exitAnnotateMode(): void {
++  leave();
++  state = INACTIVE;
++  paint();
++  for (const listener of listeners) listener();
++}
++
++// ── Movement ──
++
++/** The cursor, recovered when virtualization unmounted its text or the thread changed. */
++function liveCursor(stream: TextStream): CursorPos | null {
++  const { cursor } = state;
++  if (cursor && stream.index.has(cursor.node)) return cursor;
++  const recovered = firstVisible(stream);
++  if (recovered === null) {
++    exitAnnotateMode();
++    return null;
++  }
++  setState({ cursor: recovered, visual: null, link: null });
++  return recovered;
++}
++
++/** Scrolls just enough to keep the cursor a margin away from the view's edges. */
++function reveal(pos: CursorPos) {
++  const rect = charRect(pos);
++  const scroller = pos.node.parentElement ? scrollParent(pos.node.parentElement) : null;
++  if (!rect || !scroller) return;
++  const view = scroller.getBoundingClientRect();
++  const margin = Math.min(SCROLL_MARGIN_PX, view.height / 4);
++  if (rect.bottom > view.bottom - margin) scroller.scrollTop += rect.bottom - view.bottom + margin;
++  else if (rect.top < view.top + margin) scroller.scrollTop -= view.top + margin - rect.top;
++}
++
++function moveTo(pos: CursorPos, patch: Partial<AnnotateState> = {}) {
++  setState({ cursor: pos, link: null, status: null, ...patch });
++  reveal(pos);
++}
++
++type Motion = (stream: TextStream, cursor: CursorPos) => CursorPos | null;
++
++/**
++ * Applies a motion. The thread is virtualized, so a motion that runs off the mounted text scrolls
++ * that way and tries once more on the newly mounted messages.
++ */
++function move(
++  motion: Motion,
++  direction: 1 | -1,
++  patch: Partial<AnnotateState> = {},
++  retried = false,
++) {
++  const stream = textStream(scopes());
++  const cursor = liveCursor(stream);
++  if (!cursor) return;
++  const next = motion(stream, cursor);
++  if (next) {
++    moveTo(next, patch);
++    return;
++  }
++  const scroller = cursor.node.parentElement ? scrollParent(cursor.node.parentElement) : null;
++  if (retried || !scroller) return;
++  const before = scroller.scrollTop;
++  scroller.scrollBy({ top: direction * scroller.clientHeight * 0.5 });
++  if (scroller.scrollTop === before) return;
++  requestAnimationFrame(() => move(motion, direction, patch, true));
++}
++
++function lineMotion(direction: 1 | -1) {
++  const stream = textStream(scopes());
++  const cursor = liveCursor(stream);
++  if (!cursor) return;
++  const rect = charRect(cursor);
++  const goalX = state.goalX ?? (rect ? rect.left + rect.width / 2 : 0);
++  move((s, c) => lineMove(s, c, direction, goalX), direction, { goalX });
++}
++
++function horizontal(direction: 1 | -1) {
++  move((stream, cursor) => {
++    const next = stepPos(stream, cursor, direction);
++    // h and l stay in the block, as vim's stay on the line.
++    return next && blockOfNode(next.node) === blockOfNode(cursor.node) ? next : null;
++  }, direction);
++}
++
++/** gg / G: the thread uses its own Home/End (End follows the agent again), then a visible end. */
++function jumpEdge(last: boolean) {
++  const navigation = state.target === "thread" ? readThreadVimNavigation() : null;
++  const scroller = state.cursor?.node.parentElement
++    ? scrollParent(state.cursor.node.parentElement)
++    : null;
++  if (!navigation?.boundary(last ? "End" : "Home")) {
++    scroller?.scrollTo({ top: last ? scroller.scrollHeight : 0 });
++  }
++  requestAnimationFrame(() =>
++    requestAnimationFrame(() => {
++      const stream = textStream(scopes());
++      const edgeNode = last ? stream.nodes.at(-1) : stream.nodes[0];
++      const cursor =
++        firstVisible(stream, last) ??
++        (edgeNode ? { node: edgeNode, offset: last ? edgeNode.length - 1 : 0 } : null);
++      if (!cursor) return;
++      moveTo(last ? lineEdge(stream, cursor, false) : cursor, { goalX: null });
++    }),
++  );
++}
++
++// ── Links ──
++
++function linksIn(roots: readonly Element[]): HTMLElement[] {
++  return roots.flatMap((root) =>
++    [...root.querySelectorAll<HTMLElement>(HINTABLE_SELECTOR)].filter(
++      (element) => !element.parentElement?.closest(HINTABLE_SELECTOR),
++    ),
++  );
++}
++
++function goToLink(element: HTMLElement) {
++  const stream = textStream(scopes());
++  const pos = posAtOrAfter(stream, element);
++  if (!pos) return;
++  moveTo(pos, { link: element, goalX: null });
++}
++
++/** `]f` / `[f`: the next or previous link or file in reading order. */
++function jumpLink(direction: 1 | -1) {
++  const stream = textStream(scopes());
++  const cursor = liveCursor(stream);
++  if (!cursor) return;
++  const links = linksIn(scopes());
++  const after = (element: HTMLElement) =>
++    !!(cursor.node.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING) &&
++    !element.contains(cursor.node);
++  const before = (element: HTMLElement) =>
++    !!(element.compareDocumentPosition(cursor.node) & Node.DOCUMENT_POSITION_FOLLOWING) &&
++    !element.contains(cursor.node);
++  const target =
++    direction > 0
++      ? links.find((element) => element !== state.link && after(element))
++      : links.toReversed().find((element) => element !== state.link && before(element));
++  if (target) goToLink(target);
++}
++
++/** ↵: the link the cursor was sent to, the one under it, or the first in its block. */
++function linkUnderCursor(): HTMLElement | null {
++  const { cursor, link } = state;
++  if (link?.isConnected) return link;
++  if (!cursor) return null;
++  const under = cursor.node.parentElement?.closest<HTMLElement>(HINTABLE_SELECTOR);
++  if (under) return under;
++  const block = blockOfNode(cursor.node);
++  return block ? (linksIn([block])[0] ?? null) : null;
++}
++
++// ── Selection and actions ──
++
++/** What `V` and a bare `c`/`d` take whole: the paragraph or item, or a table's entire row. */
++function lineBlock(node: Node): Element | null {
++  const block = blockOfNode(node);
++  return block?.matches("td, th") ? (block.closest("tr") ?? block) : block;
++}
++
++function selectionRange(): Range | null {
++  const { visual, cursor } = state;
++  if (!cursor?.node.isConnected) return null;
++  if (visual?.kind === "char" && visual.anchor.node.isConnected)
++    return posRange(visual.anchor, cursor);
++  const anchorBlock = visual?.anchor.node.isConnected ? lineBlock(visual.anchor.node) : null;
++  const headBlock = lineBlock(cursor.node);
++  if (!headBlock) return null;
++  return blockSpanRange(anchorBlock ?? headBlock, headBlock);
++}
++
++function excerpt(text: string) {
++  return text.length > 200 ? `${text.slice(0, 200)}…` : text;
++}
++
++/** Wording the agent reads with the quoted span. */
++function annotationText(kind: Mark["kind"], comment: string, quoted: string | null): string {
++  const quote = quoted ? ` "${excerpt(quoted)}"` : "";
++  // oxlint-disable-next-line t3code/no-untranslated-copy -- sent to the agent, not shown in the UI
++  if (kind === "delete") return quoted ? `Delete this:${quote}` : "Delete this.";
++  // oxlint-disable-next-line t3code/no-untranslated-copy -- sent to the agent, not shown in the UI
++  return quoted ? `On${quote}: ${comment}` : comment;
++}
++
++/**
++ * Cites the range in the composer. A comment opens T3's own comment popover on the citation
++ * (one step: type, ↵ saves, ⌘↵ sends); a deletion lands as is.
++ */
++function citeInThread(kind: Mark["kind"], range: Range): boolean {
++  const sink = readThreadCiteSink();
++  const viewport = threadViewport();
++  const startElement =
++    range.startContainer instanceof Element
++      ? range.startContainer
++      : range.startContainer.parentElement;
++  const source = startElement?.closest<HTMLElement>("[data-assistant-citation-source]");
++  if (!sink || !viewport || !source) return false;
++  // A citation quotes one message; a span reaching into the next is cut at this one's end.
++  if (!source.contains(range.endContainer)) range.setEndAfter(source.lastChild ?? source);
++  const selection = {
++    isCollapsed: range.collapsed,
++    rangeCount: 1,
++    getRangeAt: () => range,
++  } as unknown as Selection;
++  const captured = captureAssistantTextSelection(viewport, selection);
++  const { assistantCitationSource, assistantCitationEnvironment, assistantCitationThread } =
++    source.dataset;
++  if (
++    !captured ||
++    !assistantCitationSource ||
++    !assistantCitationEnvironment ||
++    !assistantCitationThread
++  )
++    return false;
++  const editComment = kind === "comment";
++  awaitingCitation = editComment;
++  return sink(
++    {
++      version: 1,
++      environmentId: EnvironmentId.make(assistantCitationEnvironment),
++      threadId: ThreadId.make(assistantCitationThread),
++      messageId: MessageId.make(assistantCitationSource),
++      ...captured.selector,
++      ...(editComment ? {} : { comment: annotationText(kind, "", null) }),
++    },
++    { source: captured.source, range: captured.range, viewport },
++    { editComment },
++  );
++}
++
++function submitToFile(kind: Mark["kind"], range: Range, whole: boolean, comment: string): boolean {
++  const file = readFileAnnotateTarget();
++  if (!file) return false;
++  const text = rangeText(range);
++  const contents = file.getContents();
++  const lines = locateSourceLines(contents, text);
++  commentSeq += 1;
++  file.addComment(
++    buildFileReviewComment({
++      id: `annotate-${Date.now()}-${commentSeq}`,
++      filePath: file.relativePath,
++      startLine: lines?.startLine ?? 1,
++      endLine: lines?.endLine ?? 1,
++      // The quote pins a partial or unmatched span the line range cannot.
++      text: annotationText(kind, comment, whole && lines ? null : text),
++      contents,
++    }),
++  );
++  return true;
++}
++
++function annotate(kind: Mark["kind"]) {
++  const range = selectionRange();
++  if (!range) return;
++  const whole = state.visual?.kind !== "char";
++  recordAction("annotate", {
++    kind,
++    target: state.target,
++    selection: state.visual?.kind ?? "block",
++    chars: rangeText(range).length,
++  });
++  if (state.target === "thread") {
++    const sent = citeInThread(kind, range.cloneRange());
++    setState({
++      visual: null,
++      // The comment popover can still be cancelled, so only deletions are marked here.
++      marks: sent && kind === "delete" ? [...state.marks, { kind, range }] : state.marks,
++      status: sent ? (kind === "delete" ? "added" : null) : "failed",
++    });
++    return;
++  }
++  if (kind === "comment") {
++    setState({ draft: { range, whole }, visual: null });
++    return;
++  }
++  const sent = submitToFile(kind, range, whole, "");
++  setState({
++    visual: null,
++    marks: sent ? [...state.marks, { kind, range }] : state.marks,
++    status: sent ? "added" : "failed",
++  });
++}
++
++function saveDraft(text: string) {
++  const draft = state.draft;
++  if (!draft) return;
++  if (!text.trim()) {
++    setState({ draft: null });
++    return;
++  }
++  const sent = submitToFile("comment", draft.range, draft.whole, text.trim());
++  setState({
++    draft: null,
++    marks: sent ? [...state.marks, { kind: "comment", range: draft.range }] : state.marks,
++    status: sent ? "added" : "failed",
++  });
++}
++
++function switchTarget(target: AnnotateTarget) {
++  if (target === state.target) return;
++  // Nothing to land on there (no file open): stay where we are.
++  if (firstVisible(textStream(scopesFor(target))) === null) return;
++  leave();
++  state = INACTIVE;
++  enterAnnotateMode(target);
++}
++
++function hints() {
++  enterLinkHints({
++    roots: scopes(),
++    pick: (element, shift) => {
++      if (shift) openLink(element, true);
++      else goToLink(element);
++    },
++  });
++}
++
++// ── Keys ──
++
++function take(event: KeyboardEvent) {
++  event.preventDefault();
++  event.stopImmediatePropagation();
++}
++
++const chord = (key: NonNullable<typeof pending>["key"], event: KeyboardEvent) =>
++  pending?.key === key && event.timeStamp - pending.at < CHORD_TIMEOUT_MS;
++
++/** Normal mode's keys. Exported so the first key from outside the mode also acts. */
++export function handleAnnotateKey(event: KeyboardEvent): boolean {
++  if (!state.active || event.isComposing || event.keyCode === 229) return false;
++  if (isShortcutsHelpOpen()) return false;
++  const doc = event.view?.document ?? document;
++  if (doc.querySelector(CITATION_EDITOR_SELECTOR)) return false;
++  awaitingCitation = false;
++  const target = event.target instanceof Element ? event.target : null;
++  const box = target?.closest<HTMLTextAreaElement>(COMMENT_BOX_SELECTOR);
++  if (box) {
++    if (event.key === "Escape") {
++      take(event);
++      setState({ draft: null });
++      return true;
++    }
++    if (event.key === "Enter" && !event.shiftKey) {
++      take(event);
++      saveDraft(box.value);
++      return true;
++    }
++    return false;
++  }
++  // Menus, dialogs and popovers keep their own keys.
++  if (doc.querySelector(ESCAPE_LAYER_SELECTOR)) return false;
++  if (event.altKey || event.metaKey) return false;
++  const key = event.key;
++
++  if (event.ctrlKey) {
++    if (key === "w") {
++      pending = { key: "w", at: event.timeStamp };
++    } else if (key === "e" || key === "y") {
++      const delta = key === "e" ? SCROLL_STEP_PX : -SCROLL_STEP_PX;
++      const navigation = state.target === "thread" ? readThreadVimNavigation() : null;
++      if (!navigation?.scrollBy(delta)) {
++        const node = state.cursor?.node.parentElement;
++        (node ? scrollParent(node) : null)?.scrollBy({ top: delta });
++      }
++    } else {
++      // ⌃D/⌃U (turns), ⌃C (stop) and the rest stay T3's; the cursor follows the scroll.
++      return false;
++    }
++    take(event);
++    return true;
++  }
++
++  const afterG = chord("g", event);
++  const afterOpen = chord("]", event) || chord("[", event);
++  const bracket = pending?.key === "[" ? -1 : 1;
++  const afterWindow = chord("w", event);
++  pending = null;
++
++  if (afterWindow && (key === "l" || key === "h")) {
++    switchTarget(key === "l" ? "panel" : "thread");
++    take(event);
++    return true;
++  }
++  if (afterOpen) {
++    if (key === "f") jumpLink(bracket);
++    take(event);
++    return true;
++  }
++
++  const visual = state.visual;
++  switch (key) {
++    case "j":
++    case "ArrowDown":
++      lineMotion(1);
++      break;
++    case "k":
++    case "ArrowUp":
++      lineMotion(-1);
++      break;
++    case "l":
++    case "ArrowRight":
++      horizontal(1);
++      break;
++    case "h":
++    case "ArrowLeft":
++      horizontal(-1);
++      break;
++    case "w":
++      move(wordForward, 1, { goalX: null });
++      break;
++    case "b":
++      move(wordBack, -1, { goalX: null });
++      break;
++    case "e":
++      move(wordEnd, 1, { goalX: null });
++      break;
++    case "0":
++      move((stream, cursor) => lineEdge(stream, cursor, false), -1, { goalX: null });
++      break;
++    case "^":
++      move(
++        (stream, cursor) => {
++          let pos = lineEdge(stream, cursor, false);
++          while (/\s/.test(charAt(pos))) pos = stepPos(stream, pos, 1) ?? pos;
++          return pos;
++        },
++        -1,
++        { goalX: null },
++      );
++      break;
++    case "$":
++      move((stream, cursor) => lineEdge(stream, cursor, true), 1, { goalX: null });
++      break;
++    case "}":
++      move((stream, cursor) => blockJump(stream, cursor, 1), 1, { goalX: null });
++      break;
++    case "{":
++      move((stream, cursor) => blockJump(stream, cursor, -1), -1, { goalX: null });
++      break;
++    case "G":
++      if (!event.repeat) jumpEdge(true);
++      break;
++    case "g":
++      if (afterG) jumpEdge(false);
++      else pending = { key: "g", at: event.timeStamp };
++      break;
++    case "]":
++    case "[":
++      pending = { key, at: event.timeStamp };
++      break;
++    case "f":
++      if (afterG) {
++        const link = linkUnderCursor();
++        if (link) openLink(link, false);
++      } else if (!event.repeat) {
++        hints();
++      }
++      break;
++    case "Enter": {
++      const link = linkUnderCursor();
++      if (!link) return false;
++      openLink(link, event.shiftKey);
++      break;
++    }
++    case "v":
++    case "V": {
++      const cursor = state.cursor;
++      if (!cursor) break;
++      const kind = key === "v" ? "char" : "line";
++      setState({
++        visual: visual?.kind === kind ? null : { kind, anchor: visual?.anchor ?? cursor },
++      });
++      break;
++    }
++    case "o":
++      if (visual && state.cursor) {
++        const head = state.cursor;
++        moveTo(visual.anchor, { visual: { ...visual, anchor: head }, goalX: null });
++      }
++      break;
++    case "c":
++      annotate("comment");
++      break;
++    case "d":
++      annotate("delete");
++      break;
++    case "p":
++      switchTarget(state.target === "thread" ? "panel" : "thread");
++      break;
++    case "i":
++    case "a":
++      if (state.target === "thread") {
++        const navigation = readThreadVimNavigation();
++        exitAnnotateMode();
++        navigation?.focusComposer();
++      } else {
++        switchTarget("thread");
++      }
++      break;
++    case " ":
++      if (event.repeat || !openInbox()) return false;
++      break;
++    case "?":
++      setShortcutsHelpOpen(true);
++      break;
++    case "Escape":
++      if (visual || state.link || state.status)
++        setState({ visual: null, link: null, status: null });
++      else if (state.target === "panel") switchTarget("thread");
++      else return false;
++      break;
++    default:
++      // Swallow other plain letters so they do not type into the composer behind.
++      if (key.length !== 1) return false;
++  }
++  take(event);
++  return true;
++}
++
++// ── UI ──
++
++const ANNOTATE_CSS = `
++::highlight(${HIGHLIGHT_CURSOR}) { background-color: var(--foreground); color: var(--background); }
++::highlight(${HIGHLIGHT_SELECTION}) { background-color: color-mix(in srgb, var(--foreground) 16%, transparent); }
++::highlight(${HIGHLIGHT_COMMENT}) { text-decoration: underline wavy color-mix(in srgb, #f59e0b 80%, transparent); text-underline-offset: 3px; }
++::highlight(${HIGHLIGHT_DELETE}) { text-decoration: line-through; text-decoration-color: #ef4444; }
++[${LINK_ATTRIBUTE}] { outline: 1.5px solid var(--foreground); outline-offset: 2px; border-radius: 4px; }
++`;
++
++/** The thread's Normal mode: an nvim cursor over the replies and the right panel's file. */
++export function AnnotateMode() {
++  const view = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
++  if (!view.active) return null;
++  return (
++    <>
++      <style>{ANNOTATE_CSS}</style>
++      <ModeLine view={view} />
++      {view.draft ? <FileCommentBox key={view.marks.length} view={view} /> : null}
++    </>
++  );
++}
++
++/** nvim's mode indicator, bottom left. */
++function ModeLine({ view }: { readonly view: AnnotateState }) {
++  const gt = useGT();
++  const mode =
++    view.visual?.kind === "char"
++      ? gt`VISUAL`
++      : view.visual?.kind === "line"
++        ? gt`V-LINE`
++        : gt`NORMAL`;
++  const status =
++    view.status === "added"
++      ? gt`Added to the composer`
++      : view.status === "failed"
++        ? gt`Could not add this`
++        : null;
++  return (
++    <div
++      data-annotate-mode={view.visual ? `${view.target}:${view.visual.kind}` : view.target}
++      className="pointer-events-none fixed bottom-3 left-3 z-[125] flex items-center gap-2 rounded-md border border-foreground/10 bg-popover px-2 py-1 font-mono text-2xs shadow-sm"
++    >
++      <span
++        className={
++          view.visual
++            ? "rounded-sm bg-foreground/80 px-1.5 font-semibold text-background"
++            : "rounded-sm bg-foreground/10 px-1.5 font-semibold"
++        }
++      >
++        {mode}
++      </span>
++      <span className="text-muted-foreground">
++        {view.target === "thread" ? gt`thread` : gt`file`}
++      </span>
++      {view.marks.length > 0 ? (
++        <span className="text-muted-foreground">· {gt`${{ count: view.marks.length }} added`}</span>
++      ) : null}
++      {status ? <span className="text-muted-foreground">· {status}</span> : null}
++      <span className="text-muted-foreground">
++        · <Kbd>?</Kbd>
++      </span>
++    </div>
++  );
++}
++
++function floatingStyle(rect: DOMRect | null) {
++  const top = Math.min((rect?.bottom ?? 120) + 8, window.innerHeight - 180);
++  const left = Math.min(Math.max(rect?.left ?? 24, 12), window.innerWidth - 340);
++  return { top, left };
++}
++
++/** The file panel's comment: one box, ↵ adds it as a review comment on those lines. */
++function FileCommentBox({ view }: { readonly view: AnnotateState }) {
++  const gt = useGT();
++  const [text, setText] = useState("");
++  return (
++    <div
++      className="fixed z-[126] w-80 rounded-lg border border-foreground/10 bg-popover p-2 shadow-lg"
++      style={floatingStyle(view.draft?.range.getBoundingClientRect() ?? null)}
++    >
++      <textarea
++        data-annotate-comment=""
++        autoFocus
++        value={text}
++        onChange={(event) => setText(event.target.value)}
++        rows={3}
++        placeholder={gt`Comment for the agent…`}
++        aria-label={gt`Annotation comment`}
++        className="w-full resize-none bg-transparent text-sm outline-none placeholder:text-placeholder"
++      />
++      <div className="mt-1 flex justify-end gap-3 text-muted-foreground text-xs">
++        <KbdGroup>
++          <Kbd>↵</Kbd>
++          <span>{gt`Add`}</span>
++        </KbdGroup>
++        <KbdGroup>
++          <Kbd>Esc</Kbd>
++          <span>{gt`Cancel`}</span>
++        </KbdGroup>
++      </div>
++    </div>
++  );
++}
+diff --git a/apps/web/src/components/annotate/FileAnnotateRoot.tsx b/apps/web/src/components/annotate/FileAnnotateRoot.tsx
+new file mode 100644
+index 0000000000..4d250a3030
+--- /dev/null
++++ b/apps/web/src/components/annotate/FileAnnotateRoot.tsx
+@@ -0,0 +1,30 @@
++import { useEffect, useState, type ReactNode } from "react";
++
++import type { ReviewCommentContext } from "../../reviewCommentContext";
++import { registerFileAnnotateTarget } from "./annotateTargets";
++
++/** Lends a rendered file to annotate mode while it is on screen. Adds no box to the layout. */
++export function FileAnnotateRoot(props: {
++  readonly relativePath: string;
++  readonly contents: string;
++  readonly onComment: (comment: ReviewCommentContext) => void;
++  readonly children: ReactNode;
++}) {
++  const [root, setRoot] = useState<HTMLDivElement | null>(null);
++  const { relativePath, contents, onComment } = props;
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the shown file in the module-level annotate target slot
++  useEffect(() => {
++    if (!root) return;
++    return registerFileAnnotateTarget({
++      root,
++      relativePath,
++      getContents: () => contents,
++      addComment: onComment,
++    });
++  }, [root, relativePath, contents, onComment]);
++  return (
++    <div ref={setRoot} className="contents" data-annotate-root="file">
++      {props.children}
++    </div>
++  );
++}
+diff --git a/apps/web/src/components/annotate/annotate.logic.ts b/apps/web/src/components/annotate/annotate.logic.ts
+new file mode 100644
+index 0000000000..f7c11a8b66
+--- /dev/null
++++ b/apps/web/src/components/annotate/annotate.logic.ts
+@@ -0,0 +1,354 @@
++import { MARKDOWN_CHROME_SELECTOR } from "@t3tools/shared/markdownClipboard";
++
++/** Blocks: words end at their edges, `{` `}` jump between them and `V` selects whole ones. */
++const NAV_SELECTOR = "p, li, h1, h2, h3, h4, h5, h6, pre, blockquote, table, tr, th, td, dt, dd";
++const SKIP_SELECTOR = `${MARKDOWN_CHROME_SELECTOR}, [aria-hidden="true"], [hidden], button, script, style, svg`;
++
++/** Whole blocks from `anchor` to `head`, either order. */
++export function blockSpanRange(anchor: Element, head: Element): Range {
++  const range = anchor.ownerDocument.createRange();
++  const forward = anchor.compareDocumentPosition(head) & Node.DOCUMENT_POSITION_FOLLOWING;
++  const [first, last] = forward || anchor === head ? [anchor, head] : [head, anchor];
++  range.setStartBefore(first);
++  range.setEndAfter(last);
++  return range;
++}
++
++/**
++ * The text a range covers. Range#toString glues table cells and blocks together ("StepResult"),
++ * which then matches nothing in the source, so text from different blocks is spaced apart.
++ */
++export function rangeText(range: Range): string {
++  const root = range.commonAncestorContainer;
++  const doc = root.ownerDocument ?? (root as Document);
++  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
++  const parts: string[] = [];
++  let lastBlock: Element | null = null;
++  for (let node = walker.currentNode; node; node = walker.nextNode()!) {
++    if (node.nodeType !== Node.TEXT_NODE || !range.intersectsNode(node)) continue;
++    const text = node as Text;
++    const start = text === range.startContainer ? range.startOffset : 0;
++    const end = text === range.endContainer ? range.endOffset : text.length;
++    if (start >= end) continue;
++    const block = text.parentElement?.closest(NAV_SELECTOR) ?? null;
++    if (parts.length > 0 && block !== lastBlock) parts.push(" ");
++    parts.push(text.data.slice(start, end));
++    lastBlock = block;
++  }
++  return parts.join("").replace(/\s+/g, " ").trim();
++}
++
++/** Nearest ancestor that scrolls vertically. */
++export function scrollParent(element: Element): HTMLElement | null {
++  for (let node = element.parentElement; node; node = node.parentElement) {
++    const { overflowY } = getComputedStyle(node);
++    if ((overflowY === "auto" || overflowY === "scroll") && node.scrollHeight > node.clientHeight)
++      return node;
++  }
++  return null;
++}
++
++const normalize = (text: string) =>
++  text
++    .replace(/[`*_~#>|[\]()!\\]/g, " ")
++    .replace(/\s+/g, " ")
++    .trim()
++    .toLowerCase();
++
++function findLine(lines: readonly string[], needle: string, from: number): number {
++  for (let index = from; index < lines.length; index += 1) {
++    if (lines[index]!.includes(needle)) return index;
++  }
++  return -1;
++}
++
++function probes(words: readonly string[], fromEnd: boolean): string[] {
++  const take = (count: number) => (fromEnd ? words.slice(-count) : words.slice(0, count)).join(" ");
++  return [take(8), take(4), take(2)].filter(
++    (probe, index, all) => probe && all.indexOf(probe) === index,
++  );
++}
++
++/**
++ * Locates rendered text in its markdown source, as 1-based lines. Rendering drops markup, so
++ * both sides are normalized and matched on the opening and closing words.
++ */
++export function locateSourceLines(
++  contents: string,
++  text: string,
++): { startLine: number; endLine: number } | null {
++  const words = normalize(text).split(" ").filter(Boolean);
++  if (words.length === 0) return null;
++  const lines = contents.split(/\r\n|\r|\n/).map(normalize);
++  let start = -1;
++  for (const probe of probes(words, false)) {
++    start = findLine(lines, probe, 0);
++    if (start >= 0) break;
++  }
++  if (start < 0) return null;
++  let end = start;
++  for (const probe of probes(words, true)) {
++    const found = findLine(lines, probe, start);
++    if (found >= 0) {
++      end = found;
++      break;
++    }
++  }
++  return { startLine: start + 1, endLine: end + 1 };
++}
++
++// ── Character cursor: a position in the rendered text, moved like nvim's. ──
++
++/** A character in the rendered text: always `offset < node.length`. */
++export interface CursorPos {
++  readonly node: Text;
++  readonly offset: number;
++}
++
++/** The scopes' text in document order, without chrome or blank layout whitespace. */
++export interface TextStream {
++  readonly nodes: readonly Text[];
++  readonly index: ReadonlyMap<Text, number>;
++}
++
++const LAYOUT_PARENT_SELECTOR =
++  "ul, ol, dl, table, thead, tbody, tfoot, tr, div, section, blockquote, details";
++
++/**
++ * Whitespace between blocks (newlines in a list, a table…) is not text you read. A space between
++ * two inline elements (`Intro <a>notes.md</a>`) is, or the words around it would join.
++ */
++function isLayoutWhitespace(node: Text): boolean {
++  if (/\S/.test(node.data)) return false;
++  return node.data.includes("\n") || !!node.parentElement?.matches(LAYOUT_PARENT_SELECTOR);
++}
++
++export function textStream(scopes: readonly Element[]): TextStream {
++  const nodes: Text[] = [];
++  for (const scope of scopes) {
++    const walker = scope.ownerDocument.createTreeWalker(scope, NodeFilter.SHOW_TEXT, {
++      acceptNode: (node) =>
++        node.parentElement?.closest(SKIP_SELECTOR) || isLayoutWhitespace(node as Text)
++          ? NodeFilter.FILTER_REJECT
++          : NodeFilter.FILTER_ACCEPT,
++    });
++    for (let node = walker.nextNode(); node; node = walker.nextNode()) nodes.push(node as Text);
++  }
++  return { nodes, index: new Map(nodes.map((node, index) => [node, index])) };
++}
++
++export const charAt = (pos: CursorPos): string => pos.node.data[pos.offset] ?? "";
++const blank = (char: string) => char === "" || /\s/.test(char);
++
++/** The navigable block a text node sits in (a paragraph, item, cell…). */
++export function blockOfNode(node: Node): Element | null {
++  return node.parentElement?.closest(NAV_SELECTOR) ?? node.parentElement ?? null;
++}
++
++/** One character forward or back, crossing text nodes. */
++export function stepPos(stream: TextStream, pos: CursorPos, direction: 1 | -1): CursorPos | null {
++  const offset = pos.offset + direction;
++  if (offset >= 0 && offset < pos.node.length) return { node: pos.node, offset };
++  const index = stream.index.get(pos.node);
++  if (index === undefined) return null;
++  const node = stream.nodes[index + direction];
++  if (!node) return null;
++  return { node, offset: direction > 0 ? 0 : node.length - 1 };
++}
++
++const sameBlock = (a: CursorPos, b: CursorPos) =>
++  a.node === b.node || blockOfNode(a.node) === blockOfNode(b.node);
++
++/** `w`: the next word start. Blocks end words, so `w` at a paragraph's end goes to the next one. */
++export function wordForward(stream: TextStream, pos: CursorPos): CursorPos | null {
++  let current = pos;
++  let crossed = blank(charAt(pos));
++  for (;;) {
++    const next = stepPos(stream, current, 1);
++    if (!next) return null;
++    if (!sameBlock(current, next)) crossed = true;
++    current = next;
++    if (blank(charAt(next))) crossed = true;
++    else if (crossed) return next;
++  }
++}
++
++/** `e`: the end of this or the next word. */
++export function wordEnd(stream: TextStream, pos: CursorPos): CursorPos | null {
++  let current = stepPos(stream, pos, 1);
++  if (!current) return null;
++  while (blank(charAt(current))) {
++    const next: CursorPos | null = stepPos(stream, current, 1);
++    if (!next) return null;
++    current = next;
++  }
++  for (;;) {
++    const next = stepPos(stream, current, 1);
++    if (!next || blank(charAt(next)) || !sameBlock(current, next)) return current;
++    current = next;
++  }
++}
++
++/** `b`: the start of this or the previous word. */
++export function wordBack(stream: TextStream, pos: CursorPos): CursorPos | null {
++  let current = stepPos(stream, pos, -1);
++  if (!current) return null;
++  while (blank(charAt(current))) {
++    const previous: CursorPos | null = stepPos(stream, current, -1);
++    if (!previous) return null;
++    current = previous;
++  }
++  for (;;) {
++    const previous = stepPos(stream, current, -1);
++    if (!previous || blank(charAt(previous)) || !sameBlock(current, previous)) return current;
++    current = previous;
++  }
++}
++
++/** The first or last character of the block the cursor is in. */
++export function blockEdge(stream: TextStream, pos: CursorPos, end: boolean): CursorPos {
++  let current = pos;
++  for (;;) {
++    const next = stepPos(stream, current, end ? 1 : -1);
++    if (!next || !sameBlock(current, next)) return current;
++    current = next;
++  }
++}
++
++/** `}` / `{`: the start of the next block, or of this one / the previous one. */
++export function blockJump(stream: TextStream, pos: CursorPos, direction: 1 | -1): CursorPos | null {
++  if (direction > 0) {
++    const next = stepPos(stream, blockEdge(stream, pos, true), 1);
++    return next;
++  }
++  const start = blockEdge(stream, pos, false);
++  if (start.node !== pos.node || start.offset !== pos.offset) return start;
++  const previous = stepPos(stream, start, -1);
++  return previous ? blockEdge(stream, previous, false) : null;
++}
++
++/** The rendered box of one character; null for collapsed whitespace and line breaks. */
++export function charRect(pos: CursorPos): DOMRect | null {
++  const range = pos.node.ownerDocument.createRange();
++  range.setStart(pos.node, pos.offset);
++  range.setEnd(pos.node, Math.min(pos.offset + 1, pos.node.length));
++  for (const rect of range.getClientRects()) {
++    if (rect.width > 0 && rect.height > 0) return rect;
++  }
++  return null;
++}
++
++const centerY = (rect: DOMRect) => rect.top + rect.height / 2;
++const onLine = (rect: DOMRect, line: DOMRect) =>
++  centerY(rect) > line.top && centerY(rect) < line.bottom;
++
++/** Nearest character that has a box, walking in `direction` (the cursor itself first). */
++function rendered(
++  stream: TextStream,
++  pos: CursorPos,
++  direction: 1 | -1,
++): { pos: CursorPos; rect: DOMRect } | null {
++  let current: CursorPos | null = pos;
++  for (let guard = 0; current && guard < 4000; guard += 1) {
++    const rect = charRect(current);
++    if (rect) return { pos: current, rect };
++    current = stepPos(stream, current, direction);
++  }
++  return null;
++}
++
++/** `j` / `k`: the character on the next or previous visual line nearest the goal column. */
++export function lineMove(
++  stream: TextStream,
++  pos: CursorPos,
++  direction: 1 | -1,
++  goalX: number,
++): CursorPos | null {
++  const start = rendered(stream, pos, direction);
++  if (!start) return null;
++  let current = start.pos;
++  let line: DOMRect | null = null;
++  let best: { pos: CursorPos; distance: number } | null = null;
++  for (let guard = 0; guard < 20000; guard += 1) {
++    const next = stepPos(stream, current, direction);
++    if (!next) break;
++    current = next;
++    const rect = charRect(next);
++    if (!rect) continue;
++    if (line === null) {
++      const beyond =
++        direction > 0 ? centerY(rect) > start.rect.bottom : centerY(rect) < start.rect.top;
++      if (!beyond) continue;
++      line = rect;
++    } else if (!onLine(rect, line)) {
++      break;
++    }
++    const distance = Math.abs(rect.left + rect.width / 2 - goalX);
++    if (best === null || distance < best.distance) best = { pos: next, distance };
++  }
++  return best?.pos ?? null;
++}
++
++/** `0` / `$`: the first or last character on the cursor's visual line. */
++export function lineEdge(stream: TextStream, pos: CursorPos, end: boolean): CursorPos {
++  const start = rendered(stream, pos, end ? -1 : 1);
++  if (!start) return pos;
++  let edge = start.pos;
++  let current = start.pos;
++  for (let guard = 0; guard < 20000; guard += 1) {
++    const next = stepPos(stream, current, end ? 1 : -1);
++    if (!next) break;
++    current = next;
++    const rect = charRect(next);
++    if (!rect) continue;
++    if (!onLine(rect, start.rect)) break;
++    edge = next;
++  }
++  return edge;
++}
++
++/** The first (or last) character whose box sits between `top` and `bottom`. */
++export function visiblePos(
++  stream: TextStream,
++  top: number,
++  bottom: number,
++  fromEnd: boolean,
++): CursorPos | null {
++  const nodes = fromEnd ? [...stream.nodes].reverse() : stream.nodes;
++  for (const node of nodes) {
++    const range = node.ownerDocument.createRange();
++    range.selectNodeContents(node);
++    const box = range.getBoundingClientRect();
++    if (box.bottom <= top || box.top >= bottom) continue;
++    for (let step = 0; step < node.length; step += 1) {
++      const pos = { node, offset: fromEnd ? node.length - 1 - step : step };
++      const rect = charRect(pos);
++      if (rect && rect.top >= top - 1 && rect.bottom <= bottom + 1) return pos;
++    }
++  }
++  return null;
++}
++
++export function comparePos(a: CursorPos, b: CursorPos): number {
++  if (a.node === b.node) return a.offset - b.offset;
++  return a.node.compareDocumentPosition(b.node) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
++}
++
++/** Inclusive range between two cursor positions, either order. */
++export function posRange(a: CursorPos, b: CursorPos): Range {
++  const [start, end] = comparePos(a, b) <= 0 ? [a, b] : [b, a];
++  const range = start.node.ownerDocument.createRange();
++  range.setStart(start.node, start.offset);
++  range.setEnd(end.node, Math.min(end.offset + 1, end.node.length));
++  return range;
++}
++
++/** The first cursor position at or after a DOM node (a link, a chip). */
++export function posAtOrAfter(stream: TextStream, target: Node): CursorPos | null {
++  for (const node of stream.nodes) {
++    if (target.contains(node)) return { node, offset: 0 };
++    if (target.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING)
++      return { node, offset: 0 };
++  }
++  return null;
++}
+diff --git a/apps/web/src/components/annotate/annotateTargets.ts b/apps/web/src/components/annotate/annotateTargets.ts
+new file mode 100644
+index 0000000000..1e422709d6
+--- /dev/null
++++ b/apps/web/src/components/annotate/annotateTargets.ts
+@@ -0,0 +1,47 @@
++import type { AssistantCitation } from "@t3tools/contracts";
++
++import type { AssistantCitationSourceAnchor } from "../../lib/assistantTextSelection";
++import type { ReviewCommentContext } from "../../reviewCommentContext";
++
++/** The rendered markdown file in the right panel, lent by FilePreviewPanel while it is shown. */
++export interface FileAnnotateTarget {
++  readonly root: HTMLElement;
++  readonly relativePath: string;
++  readonly getContents: () => string;
++  readonly addComment: (comment: ReviewCommentContext) => void;
++}
++
++/**
++ * The main chat view's way into the composer for thread citations. `editComment` opens the
++ * composer's own comment popover on the new citation; without it the citation lands as is.
++ */
++export type ThreadCiteSink = (
++  citation: AssistantCitation,
++  sourceAnchor: AssistantCitationSourceAnchor,
++  options?: { readonly editComment?: boolean },
++) => boolean;
++
++let fileTarget: FileAnnotateTarget | null = null;
++let threadSink: ThreadCiteSink | null = null;
++
++export function registerFileAnnotateTarget(target: FileAnnotateTarget): () => void {
++  fileTarget = target;
++  return () => {
++    if (fileTarget === target) fileTarget = null;
++  };
++}
++
++export function readFileAnnotateTarget(): FileAnnotateTarget | null {
++  return fileTarget?.root.isConnected ? fileTarget : null;
++}
++
++export function registerThreadCiteSink(sink: ThreadCiteSink): () => void {
++  threadSink = sink;
++  return () => {
++    if (threadSink === sink) threadSink = null;
++  };
++}
++
++export function readThreadCiteSink(): ThreadCiteSink | null {
++  return threadSink;
++}
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index 48e8561496..1eae2b227d 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -444,6 +444,7 @@ export interface ChatComposerHandle {
+   citeAssistantText: (
+     citation: AssistantCitation,
+     sourceAnchor: AssistantCitationSourceAnchor,
++    options?: { readonly editComment?: boolean },
+   ) => boolean;
+   replyToResponse: (response: ResponseContextRecord) => boolean;
+   openModelPicker: () => void;
+@@ -4476,11 +4477,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+         }
+         return insertComposerTextAtEndStable(paste.text);
+       },
+-      citeAssistantText: (citation, sourceAnchor) =>
++      citeAssistantText: (citation, sourceAnchor, options) =>
+         insertComposerTextStable(
+           formatAssistantCitationForComposer(citation, citation.comment),
+           "cursor",
+-          { ensureLeadingBoundary: true, citationCommentAnchor: sourceAnchor },
++          options?.editComment === false
++            ? { ensureLeadingBoundary: true, focus: false }
++            : { ensureLeadingBoundary: true, citationCommentAnchor: sourceAnchor },
+         ),
+       replyToResponse: (response) => {
+         // An open question owns the composer, and its answer would not carry the reply.
+diff --git a/apps/web/src/components/chat/useTimelineFollow.ts b/apps/web/src/components/chat/useTimelineFollow.ts
+index c6f486065f..2fff9bb2e3 100644
+--- a/apps/web/src/components/chat/useTimelineFollow.ts
++++ b/apps/web/src/components/chat/useTimelineFollow.ts
+@@ -427,6 +427,16 @@ export function useTimelineFollow(input: TimelineFollowInput) {
+     return true;
+   };
+   const onComposerPageScrollKeyDownStable = useStableCallback(onComposerPageScrollKeyDown);
++  /** Small keyboard steps (vim j/k). Going up leaves the end the way a wheel would. */
++  const scrollTimelineBy = (delta: number) => {
++    const viewport = viewportRef.current;
++    if (!viewport) return false;
++    cancelBoundaryScroll();
++    if (delta < 0) viewport.navigate({ releasesFollow: true });
++    viewport.scrollNode.scrollBy({ top: delta });
++    return true;
++  };
++  const scrollTimelineByStable = useStableCallback(scrollTimelineBy);
+   // The list does not follow footer layout, so the resting composer cannot scroll it. Growth
+   // above the composer (a new notice) would cover the last rows instead.
+   const followedInsetRef = useRef(composerTimelineInset);
+@@ -638,6 +648,7 @@ export function useTimelineFollow(input: TimelineFollowInput) {
+     onComposerPageScrollKeyDownStable,
+     onComposerPageScrollKeyUpStable,
+     onComposerPageScrollReleaseStable,
++    scrollTimelineByStable,
+     scrollToEnd: scrollToEndStable,
+     onTimelineAnchorReadyStable,
+     onTimelineAnchorSizeChangedStable,
+diff --git a/apps/web/src/components/files/FilePreviewPanel.tsx b/apps/web/src/components/files/FilePreviewPanel.tsx
+index 22fd9273fc..ef34abdf63 100644
+--- a/apps/web/src/components/files/FilePreviewPanel.tsx
++++ b/apps/web/src/components/files/FilePreviewPanel.tsx
+@@ -1,4 +1,5 @@
+ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
++import { FileAnnotateRoot } from "../annotate/FileAnnotateRoot";
+ import { type FileTabMode, useRightPanelStore } from "~/rightPanelStore";
+ import {
+   DownloadIcon,
+@@ -2198,20 +2199,32 @@ function FilePreviewPanelContent({
+                 <MermaidFilePreview text={file.data.contents} />
+               </Suspense>
+             ) : isMarkdown && renderMarkdown ? (
+-              <RenderedMarkdownSurface
+-                key={relativePath}
+-                environmentId={environmentId}
+-                cwd={cwd}
++              <FileAnnotateRoot
+                 relativePath={relativePath}
+-                threadRef={threadRef}
+                 contents={file.data.contents}
+-                // A refresh re-mints embedded images too; their cached URLs keep the old bytes.
+-                workspaceMutationId={withRefreshRevision(workspaceMutationId, fileRefreshRevision)}
+-                readOnly={
+-                  file.data.truncated || file.data.readOnly === true || isHostFile || !canWriteFiles
+-                }
+-                onPendingChange={handlePendingChange}
+-              />
++                onComment={(comment) => addReviewComment(composerDraftTarget, comment)}
++              >
++                <RenderedMarkdownSurface
++                  key={relativePath}
++                  environmentId={environmentId}
++                  cwd={cwd}
++                  relativePath={relativePath}
++                  threadRef={threadRef}
++                  contents={file.data.contents}
++                  // A refresh re-mints embedded images too; their cached URLs keep the old bytes.
++                  workspaceMutationId={withRefreshRevision(
++                    workspaceMutationId,
++                    fileRefreshRevision,
++                  )}
++                  readOnly={
++                    file.data.truncated ||
++                    file.data.readOnly === true ||
++                    isHostFile ||
++                    !canWriteFiles
++                  }
++                  onPendingChange={handlePendingChange}
++                />
++              </FileAnnotateRoot>
+             ) : tableDelimiter && renderTable ? (
+               <DelimitedTablePreview
+                 key={`${threadRef.threadId}:${relativePath}`}
+diff --git a/apps/web/src/components/inbox/InboxOverlay.tsx b/apps/web/src/components/inbox/InboxOverlay.tsx
+new file mode 100644
+index 0000000000..5a4eb3f77e
+--- /dev/null
++++ b/apps/web/src/components/inbox/InboxOverlay.tsx
+@@ -0,0 +1,554 @@
++import { RegistryContext, useAtomValue } from "@effect/atom-react";
++import { parseScopedThreadKey, scopeProjectRef } from "@t3tools/client-runtime/environment";
++import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
++import { threadWokeAt } from "@t3tools/client-runtime/state/thread-settled";
++import { resolveThreadActivityTimestamp } from "@t3tools/client-runtime/state/thread-sort";
++import type { ContextMenuSource, ScopedThreadRef } from "@t3tools/contracts";
++import { isMacPlatform } from "@t3tools/shared/keybindings";
++import { useRouter } from "@tanstack/react-router";
++import { useGT } from "gt-react";
++import type { AtomRegistry } from "effect/reactivity";
++import { use, useEffect, useRef, useState } from "react";
++
++import { cn } from "../../lib/utils";
++import { registerInboxAdvance } from "../../advanceToNextThread";
++import { contextMenuSourceOf } from "../../contextMenuSource";
++import { openThreadActionsMenu } from "../../threadActionsMenu";
++import { setShortcutsHelpOpen } from "../vim/ShortcutsHelp";
++import { registerInboxOpener, setInboxOpen } from "../vim/threadNavigation";
++import { isCommandPaletteOpen, openCommandPalette } from "../../commandPaletteBus";
++import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
++import { registerCommands } from "../../shortcuts/dispatcher";
++import { readThreadShell } from "../../state/entities";
++import { environmentThreadShells } from "../../state/threads";
++import { buildThreadRouteParams, resolveThreadRouteRef } from "../../threadRoutes";
++import { useUiStateStore } from "../../uiStateStore";
++import { useProjectLookups } from "../CommandPaletteLookups";
++import { ProjectFavicon } from "../ProjectFavicon";
++import { sidebarProviderEntriesAtom } from "../Sidebar";
++import { resolveThreadLastVisitedAt } from "../Sidebar.logic";
++import {
++  RelativeTimeLabel,
++  resolveSidebarThreadStatus,
++  SidebarProviderStack,
++  ThreadTopStatusLabel,
++  type SidebarProviderEntry,
++} from "../sidebar/SidebarThreadRow";
++import { CommandFooter, CommandListHeading, CommandOverlayPopup } from "../ui/command";
++import { Kbd, KbdGroup } from "../ui/kbd";
++import {
++  buildInbox,
++  matchesInboxFilter,
++  nextInboxKey,
++  threadKeyOf,
++  type Inbox,
++  type InboxEntry,
++  type InboxSectionId,
++} from "./inbox.logic";
++
++const EMPTY_PROVIDER_ENTRIES: ReadonlyMap<string, SidebarProviderEntry> = new Map();
++const MODAL_SELECTOR =
++  '[data-slot="dialog-popup"][data-open],[data-slot="alert-dialog-popup"][data-open],[data-slot="sheet-popup"][data-open]';
++
++function readInbox(registry: AtomRegistry.AtomRegistry, now: string): Inbox {
++  const visitedById = useUiStateStore.getState().threadLastVisitedAtById;
++  return buildInbox({
++    threads: registry.get(environmentThreadShells.visibleThreadShellsAtom),
++    delegatedUnderParent: registry.get(environmentThreadShells.delegatedUnderParentAtom),
++    now,
++    lastVisitedAt: (key, thread) =>
++      resolveThreadLastVisitedAt(thread.lastVisitedAt, visitedById[key]),
++  });
++}
++
++/** True while a dialog is open, e.g. one a menu action opened; the inbox steps aside for it. */
++function useModalOpen(): boolean {
++  const [modalOpen, setModalOpen] = useState(false);
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors dialogs mounted outside React's tree order
++  useEffect(() => {
++    const update = () => setModalOpen(document.querySelector(MODAL_SELECTOR) !== null);
++    update();
++    const observer = new MutationObserver(update);
++    observer.observe(document.body, {
++      subtree: true,
++      childList: true,
++      attributes: true,
++      attributeFilter: ["data-open"],
++    });
++    return () => observer.disconnect();
++  }, []);
++  return modalOpen;
++}
++
++function navigateToThread(router: ReturnType<typeof useRouter>, key: string) {
++  const ref = parseScopedThreadKey(key);
++  if (ref === null) return;
++  void router.navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(ref) });
++}
++
++/** ⌃Space works from anywhere, the composer included; Space alone opens it from Normal mode. */
++function isInboxShortcut(event: KeyboardEvent): boolean {
++  return (
++    event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && event.code === "Space"
++  );
++}
++
++/** ⌃Space (or Space in Normal mode) opens a keyboard-first inbox; "send and next" walks the same queue. */
++export function InboxOverlay() {
++  const router = useRouter();
++  const registry = use(RegistryContext);
++  const [open, setOpen] = useState(false);
++
++  const navigateTo = (key: string) => navigateToThread(router, key);
++
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the inbox queue in the module-level advanceToNextThread registry
++  useEffect(
++    () =>
++      registerInboxAdvance((threadRef: ScopedThreadRef) => {
++        // Snapshot now: starting the turn moves the sent thread out of the queue.
++        const next = nextInboxKey(
++          readInbox(registry, new Date().toISOString()),
++          threadKeyOf({ environmentId: threadRef.environmentId, id: threadRef.threadId }),
++        );
++        return next === null ? null : () => navigateToThread(router, next);
++      }),
++    [registry, router],
++  );
++
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- global shortcut listener
++  useEffect(() => {
++    const onKeyDown = (event: KeyboardEvent) => {
++      if (!isInboxShortcut(event)) return;
++      if (!open && (isCommandPaletteOpen() || document.querySelector(MODAL_SELECTOR) !== null))
++        return;
++      event.preventDefault();
++      event.stopImmediatePropagation();
++      // Leave the composer first, so its own refocusing cannot keep the keys.
++      if (!open) (document.activeElement as HTMLElement | null)?.blur?.();
++      setOpen((value) => !value);
++    };
++    window.addEventListener("keydown", onKeyDown, true);
++    return () => window.removeEventListener("keydown", onKeyDown, true);
++  }, [open]);
++
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- lets Normal mode's Space open the inbox
++  useEffect(
++    () =>
++      registerInboxOpener(() => {
++        (document.activeElement as HTMLElement | null)?.blur?.();
++        setOpen(true);
++      }),
++    [],
++  );
++
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tells vim Normal mode the inbox owns the keyboard
++  useEffect(() => {
++    setInboxOpen(open);
++    return () => setInboxOpen(false);
++  }, [open]);
++
++  if (!open) return null;
++  return (
++    <InboxPanel
++      currentKey={(() => {
++        const ref = resolveThreadRouteRef(router.state.matches.at(-1)?.params ?? {});
++        return ref === null
++          ? null
++          : threadKeyOf({ environmentId: ref.environmentId, id: ref.threadId });
++      })()}
++      onClose={() => setOpen(false)}
++      onOpen={(key) => {
++        setOpen(false);
++        navigateTo(key);
++      }}
++    />
++  );
++}
++
++interface Row {
++  readonly section: InboxSectionId;
++  readonly entry: InboxEntry;
++}
++
++function InboxPanel(props: {
++  readonly currentKey: string | null;
++  readonly onClose: () => void;
++  readonly onOpen: (key: string) => void;
++}) {
++  const gt = useGT();
++  // Subscribing keeps the open list live as statuses change.
++  const threads = useAtomValue(environmentThreadShells.visibleThreadShellsAtom);
++  const delegatedUnderParent = useAtomValue(environmentThreadShells.delegatedUnderParentAtom);
++  const visitedById = useUiStateStore((state) => state.threadLastVisitedAtById);
++  const projectLookups = useProjectLookups();
++  const providerEntriesByEnvironment = useAtomValue(sidebarProviderEntriesAtom);
++  const [now] = useState(() => new Date().toISOString());
++  const [query, setQuery] = useState("");
++  const [showAll, setShowAll] = useState(false);
++  const [highlight, setHighlight] = useState(0);
++  // Normal: letters act (j/k, l, h, gg, G). Filter: letters type, Esc returns to Normal.
++  const [mode, setMode] = useState<"normal" | "filter">("normal");
++  const panelRef = useRef<HTMLDivElement>(null);
++  const inputRef = useRef<HTMLInputElement>(null);
++  const pendingG = useRef(0);
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- moves focus with the mode so keys reach the right place
++  useEffect(() => {
++    if (mode === "filter") inputRef.current?.focus();
++    else panelRef.current?.focus();
++  }, [mode]);
++  // The composer refocuses itself (thread open, window focus, dictation). While the inbox is open
++  // it keeps the keyboard; its actions menu and the dialogs it opens may take focus.
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- holds focus inside the inbox while it is open
++  useEffect(() => {
++    const onFocusIn = (event: FocusEvent) => {
++      const target = event.target instanceof Element ? event.target : null;
++      const panel = panelRef.current;
++      if (!panel || target === null || panel.contains(target)) return;
++      if (target.closest('[data-context-menu="true"],[role="dialog"],[role="alertdialog"]')) return;
++      if (document.querySelector(MODAL_SELECTOR) !== null) return;
++      (mode === "filter" ? inputRef.current : panel)?.focus();
++    };
++    document.addEventListener("focusin", onFocusIn, true);
++    return () => document.removeEventListener("focusin", onFocusIn, true);
++  }, [mode]);
++  const modalOpen = useModalOpen();
++  const handleNewThread = useNewThreadHandler();
++  const { onClose } = props;
++
++  // A capture scope, newest first, so ⌘N acts here instead of the app's own New thread.
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- claims ⌘N/⌘⇧N while the inbox is open
++  useEffect(
++    () =>
++      registerCommands(
++        {},
++        {
++          capture: true,
++          onKeyDown: (event) => {
++            const mod = isMacPlatform(navigator.platform) ? event.metaKey : event.ctrlKey;
++            if (!mod || event.altKey || event.key.toLowerCase() !== "n") return false;
++            event.preventDefault();
++            event.stopPropagation();
++            onClose();
++            const selectedKey =
++              document.querySelector<HTMLElement>("[data-inbox-selected]")?.dataset.inboxKey;
++            const ref = selectedKey ? parseScopedThreadKey(selectedKey) : null;
++            const thread = ref ? readThreadShell(ref) : null;
++            // ⌘N picks the project; ⌘⇧N reuses the selected thread's project.
++            if (!event.shiftKey || thread === null) openCommandPalette({ open: "new-thread-in" });
++            else void handleNewThread(scopeProjectRef(thread.environmentId, thread.projectId));
++            return true;
++          },
++        },
++      ),
++    [handleNewThread, onClose],
++  );
++
++  const inbox = buildInbox({
++    threads,
++    delegatedUnderParent,
++    now,
++    lastVisitedAt: (key, thread) =>
++      resolveThreadLastVisitedAt(thread.lastVisitedAt, visitedById[key]),
++  });
++  const projectTitle = (thread: EnvironmentThreadShell) =>
++    projectLookups.projectByKey.get(`${thread.environmentId}:${thread.projectId}`)?.title;
++
++  const filtering = query.trim() !== "";
++  const expanded = showAll || filtering;
++  const baseSections: ReadonlyArray<{
++    readonly id: InboxSectionId;
++    readonly label: string;
++    readonly entries: readonly InboxEntry[];
++    readonly collapsed: boolean;
++  }> = [
++    { id: "needsYou", label: gt`Needs you`, entries: inbox.needsYou, collapsed: false },
++    { id: "yourTurn", label: gt`Your turn`, entries: inbox.yourTurn, collapsed: false },
++    { id: "working", label: gt`Working`, entries: inbox.working, collapsed: !expanded },
++    { id: "snoozed", label: gt`Snoozed`, entries: inbox.snoozed, collapsed: !expanded },
++  ];
++  const sections = baseSections.map((section) => ({
++    ...section,
++    entries: section.entries.filter((entry) =>
++      matchesInboxFilter(entry, query, projectTitle(entry.thread)),
++    ),
++  }));
++  const rows: Row[] = sections.flatMap((section) =>
++    section.collapsed ? [] : section.entries.map((entry) => ({ section: section.id, entry })),
++  );
++  const selected = Math.min(highlight, Math.max(rows.length - 1, 0));
++  const waitingCount = inbox.needsYou.length + inbox.yourTurn.filter((e) => e.unread).length;
++
++  const move = (delta: number) => {
++    if (rows.length === 0) return;
++    setHighlight((selected + delta + rows.length) % rows.length);
++  };
++  const openActions = (
++    entry: InboxEntry,
++    position: { x: number; y: number },
++    source: ContextMenuSource,
++  ) => {
++    const ref = parseScopedThreadKey(entry.key);
++    if (ref !== null) openThreadActionsMenu(ref, position, source);
++  };
++  const openSelectedActions = (source: ContextMenuSource) => {
++    const row = rows[selected];
++    const bounds = document.querySelector("[data-inbox-selected]")?.getBoundingClientRect();
++    if (row && bounds) openActions(row.entry, { x: bounds.left + 32, y: bounds.bottom }, source);
++  };
++  const onKeyDown = (event: React.KeyboardEvent) => {
++    if (event.nativeEvent.isComposing) return;
++    const inFilter = mode === "filter";
++    const input = event.target instanceof HTMLInputElement ? event.target : null;
++    const caretAtEnd = input === null || input.selectionStart === input.value.length;
++    const ctrlOnly = event.ctrlKey && !event.metaKey && !event.altKey;
++    const plain = !event.ctrlKey && !event.metaKey && !event.altKey;
++    const key = event.key;
++    const chordG = pendingG.current > 0 && event.timeStamp - pendingG.current < 800;
++    pendingG.current = 0;
++
++    if (key === "ArrowDown" || (ctrlOnly && key === "n")) move(1);
++    else if (key === "ArrowUp" || (ctrlOnly && key === "p")) move(-1);
++    else if (key === "Enter") {
++      const row = rows[selected];
++      if (row) props.onOpen(row.entry.key);
++    } else if (key === "Tab") setShowAll((value) => !value);
++    else if (
++      key === "ContextMenu" ||
++      (event.shiftKey && key === "F10") ||
++      (key === "ArrowRight" && caretAtEnd && !event.shiftKey) ||
++      (!inFilter && plain && key === "l")
++    )
++      openSelectedActions("keyboard");
++    else if (inFilter) {
++      if (key !== "Escape") return;
++      setMode("normal");
++    } else if (!plain) return;
++    else if (key === "j") move(1);
++    else if (key === "k") move(-1);
++    else if (key === "h" || key === "ArrowLeft" || key === "Escape" || key === " ") props.onClose();
++    else if (key === "/") setMode("filter");
++    else if (key === "?") setShortcutsHelpOpen(true);
++    else if (key === "G") setHighlight(Math.max(rows.length - 1, 0));
++    else if (key === "g") {
++      if (chordG) setHighlight(0);
++      else pendingG.current = event.timeStamp;
++    } else return;
++    event.preventDefault();
++    event.stopPropagation();
++  };
++
++  let rowIndex = 0;
++  return (
++    <div
++      className={cn(
++        "fixed inset-0 z-[130] bg-black/20 [-webkit-app-region:no-drag]",
++        // A dialog opened from a thread action sits below this layer; step aside until it closes.
++        modalOpen && "hidden",
++      )}
++      onPointerDown={(event) => {
++        if (event.target === event.currentTarget) props.onClose();
++      }}
++    >
++      <CommandOverlayPopup
++        ref={panelRef}
++        tabIndex={-1}
++        // Marks a modal layer, so the chat's type-to-focus leaves Normal mode letters alone.
++        role="dialog"
++        aria-modal="true"
++        aria-label={gt`Inbox`}
++        data-inbox-root=""
++        onKeyDown={onKeyDown}
++        surface="solid"
++        className="max-h-[min(80vh,720px)]"
++      >
++        <div className="flex items-center gap-3 border-b border-foreground/[0.07] px-4 py-3">
++          <input
++            ref={inputRef}
++            value={query}
++            onFocus={() => setMode("filter")}
++            onChange={(event) => {
++              setQuery(event.target.value);
++              setHighlight(0);
++            }}
++            placeholder={mode === "filter" ? gt`Filter threads…` : gt`/ to filter`}
++            aria-label={gt`Filter threads`}
++            className="min-w-0 flex-1 bg-transparent text-base outline-none placeholder:text-placeholder"
++          />
++          <span className="shrink-0 text-muted-foreground text-xs tabular-nums">
++            {gt`${{ count: waitingCount }} waiting on you`}
++          </span>
++        </div>
++        <div role="listbox" className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-2">
++          {sections.map((section) => {
++            if (section.entries.length === 0) return null;
++            return (
++              <div key={section.id} className="mb-1">
++                <CommandListHeading>
++                  <span className="flex items-center justify-between">
++                    <span>{section.label}</span>
++                    <span className="tabular-nums">
++                      {section.collapsed
++                        ? gt`${{ count: section.entries.length }} · Tab to show`
++                        : section.entries.length}
++                    </span>
++                  </span>
++                </CommandListHeading>
++                {section.collapsed
++                  ? null
++                  : section.entries.map((entry) => {
++                      const index = rowIndex++;
++                      return (
++                        <InboxRow
++                          key={entry.key}
++                          entry={entry}
++                          now={now}
++                          current={entry.key === props.currentKey}
++                          selected={index === selected}
++                          visitedAt={visitedById[entry.key]}
++                          projectLookups={projectLookups}
++                          providerEntryByInstanceId={
++                            providerEntriesByEnvironment.get(entry.thread.environmentId) ??
++                            EMPTY_PROVIDER_ENTRIES
++                          }
++                          onHover={() => setHighlight(index)}
++                          onOpen={() => props.onOpen(entry.key)}
++                          onActions={(position, source) => {
++                            setHighlight(index);
++                            openActions(entry, position, source);
++                          }}
++                        />
++                      );
++                    })}
++              </div>
++            );
++          })}
++          {rows.length === 0 ? (
++            <div className="px-3 py-8 text-center text-muted-foreground text-sm">
++              {filtering ? gt`No threads match.` : gt`Inbox zero. Nothing is waiting on you.`}
++            </div>
++          ) : null}
++        </div>
++        <CommandFooter>
++          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
++            <KbdGroup>
++              <Kbd>j</Kbd>
++              <Kbd>k</Kbd>
++              <span>{gt`Move`}</span>
++            </KbdGroup>
++            <KbdGroup>
++              <Kbd>↵</Kbd>
++              <span>{gt`Open`}</span>
++            </KbdGroup>
++            <KbdGroup>
++              <Kbd>l</Kbd>
++              <span>{gt`Actions`}</span>
++            </KbdGroup>
++            <KbdGroup>
++              <Kbd>/</Kbd>
++              <span>{gt`Filter`}</span>
++            </KbdGroup>
++            <KbdGroup>
++              <Kbd>{isMacPlatform(navigator.platform) ? "⌘N" : "Ctrl+N"}</Kbd>
++              <span>{gt`New thread`}</span>
++            </KbdGroup>
++            <KbdGroup>
++              <Kbd>Tab</Kbd>
++              <span>{showAll ? gt`Hide working and snoozed` : gt`Show working and snoozed`}</span>
++            </KbdGroup>
++            <KbdGroup>
++              <Kbd>h</Kbd>
++              <span>{gt`Close`}</span>
++            </KbdGroup>
++          </div>
++        </CommandFooter>
++      </CommandOverlayPopup>
++    </div>
++  );
++}
++
++function InboxRow(props: {
++  readonly entry: InboxEntry;
++  readonly now: string;
++  readonly current: boolean;
++  readonly selected: boolean;
++  readonly visitedAt: string | undefined;
++  readonly projectLookups: ReturnType<typeof useProjectLookups>;
++  readonly providerEntryByInstanceId: ReadonlyMap<string, SidebarProviderEntry>;
++  readonly onHover: () => void;
++  readonly onActions: (position: { x: number; y: number }, source: ContextMenuSource) => void;
++  readonly onOpen: () => void;
++}) {
++  const gt = useGT();
++  const { thread } = props.entry;
++  const projectKey = `${thread.environmentId}:${thread.projectId}`;
++  const project = props.projectLookups.projectByKey.get(projectKey) ?? null;
++  const { status, topStatus } = resolveSidebarThreadStatus(
++    thread,
++    resolveThreadLastVisitedAt(thread.lastVisitedAt, props.visitedAt),
++    threadWokeAt(thread, { now: props.now }),
++    gt,
++  );
++  return (
++    <div
++      ref={props.selected ? (node) => node?.scrollIntoView({ block: "nearest" }) : undefined}
++      role="option"
++      aria-selected={props.selected}
++      data-inbox-selected={props.selected || undefined}
++      data-inbox-key={props.entry.key}
++      className="flex cursor-default select-none items-center gap-2.5 rounded-md px-2 py-1.5 text-sm aria-selected:bg-foreground/[0.08] dark:aria-selected:bg-foreground/[0.12] forced-colors:aria-selected:outline-2 forced-colors:aria-selected:outline-solid forced-colors:aria-selected:-outline-offset-2"
++      onPointerMove={props.onHover}
++      onClick={props.onOpen}
++      onContextMenu={(event) => {
++        event.preventDefault();
++        props.onActions({ x: event.clientX, y: event.clientY }, contextMenuSourceOf(event));
++      }}
++    >
++      {project ? (
++        <ProjectFavicon
++          project={project}
++          fallbackProjects={props.projectLookups.projectIconFallbacksByKey.get(projectKey) ?? []}
++          className="size-4 shrink-0"
++        />
++      ) : (
++        <span className="size-4 shrink-0" />
++      )}
++      <span className="flex min-w-0 flex-1 flex-col">
++        <span className="flex h-5 min-w-0 items-center gap-1.5">
++          {props.entry.unread ? (
++            <span aria-label={gt`Unread`} className="size-1.5 shrink-0 rounded-full bg-primary" />
++          ) : null}
++          <span className="min-w-0 flex-1 truncate font-medium">{thread.title}</span>
++          <span className="flex shrink-0 items-center gap-2 text-muted-foreground text-xs tabular-nums">
++            {props.current ? <span>{gt`Current`}</span> : null}
++            {topStatus ? (
++              <ThreadTopStatusLabel topStatus={topStatus} status={status} thread={thread} />
++            ) : (
++              <RelativeTimeLabel timestamp={resolveThreadActivityTimestamp(thread)} />
++            )}
++          </span>
++        </span>
++        <span className="flex h-4 min-w-0 items-center gap-1.5 text-secondary-label text-xs">
++          {project ? <span className="max-w-[40%] shrink-0 truncate">{project.title}</span> : null}
++          {thread.branch ? (
++            <>
++              {project ? <span className="shrink-0 text-muted-foreground/70">·</span> : null}
++              <span className="min-w-0 truncate font-mono">{thread.branch}</span>
++            </>
++          ) : null}
++          <span className="flex-1" />
++          {topStatus ? (
++            <span className="shrink-0 tabular-nums">
++              <RelativeTimeLabel timestamp={resolveThreadActivityTimestamp(thread)} />
++            </span>
++          ) : null}
++          <span className="inline-flex shrink-0 items-center gap-1">
++            <SidebarProviderStack
++              thread={thread}
++              providerEntryByInstanceId={props.providerEntryByInstanceId}
++            />
++          </span>
++        </span>
++      </span>
++    </div>
++  );
++}
+diff --git a/apps/web/src/components/inbox/inbox.logic.ts b/apps/web/src/components/inbox/inbox.logic.ts
+new file mode 100644
+index 0000000000..5e7399853d
+--- /dev/null
++++ b/apps/web/src/components/inbox/inbox.logic.ts
+@@ -0,0 +1,141 @@
++import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
++import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
++import { partitionThreadList } from "@t3tools/client-runtime/state/thread-list";
++import { threadWokeAt } from "@t3tools/client-runtime/state/thread-settled";
++import { resolveThreadActivityTimestamp } from "@t3tools/client-runtime/state/thread-sort";
++import {
++  hasUnseenCompletion,
++  resolveThreadListRowStatus,
++  type ThreadListStatus,
++} from "@t3tools/client-runtime/state/thread-status";
++
++export type InboxSectionId = "needsYou" | "yourTurn" | "working" | "snoozed";
++
++export interface InboxEntry {
++  readonly key: string;
++  readonly thread: EnvironmentThreadShell;
++  readonly status: ThreadListStatus;
++  readonly unread: boolean;
++}
++
++export interface Inbox {
++  readonly needsYou: readonly InboxEntry[];
++  readonly yourTurn: readonly InboxEntry[];
++  readonly working: readonly InboxEntry[];
++  readonly snoozed: readonly InboxEntry[];
++}
++
++/** The agent is blocked on the user: answer, approve, or fix. */
++const NEEDS_YOU: ReadonlySet<ThreadListStatus> = new Set([
++  "approval",
++  "input",
++  "action",
++  "request",
++  "failed",
++  "limited",
++]);
++const BUSY: ReadonlySet<ThreadListStatus> = new Set(["preparing", "working"]);
++// Within Needs you, questions come before failures.
++const NEEDS_YOU_RANK: Partial<Record<ThreadListStatus, number>> = {
++  approval: 0,
++  input: 0,
++  action: 0,
++  request: 1,
++  failed: 2,
++  limited: 3,
++};
++
++export const threadKeyOf = (thread: Pick<EnvironmentThreadShell, "environmentId" | "id">) =>
++  scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
++
++const activityMs = (thread: EnvironmentThreadShell) =>
++  Date.parse(resolveThreadActivityTimestamp(thread) ?? thread.updatedAt) || 0;
++
++/**
++ * Splits open threads into what needs the user, what is waiting on their reply, what is still
++ * working and what is snoozed. Settled threads are done and stay out. Reuses the sidebar's
++ * partition so both agree on settled, snoozed and hidden subagents.
++ */
++export function buildInbox(input: {
++  readonly threads: readonly EnvironmentThreadShell[];
++  readonly now: string;
++  readonly delegatedUnderParent?: ReadonlySet<string> | undefined;
++  readonly lastVisitedAt: (key: string, thread: EnvironmentThreadShell) => string | undefined;
++}): Inbox {
++  const partition = partitionThreadList({
++    threads: input.threads.filter((thread) => thread.archivedAt === null),
++    now: input.now,
++    delegatedUnderParent: input.delegatedUnderParent,
++    workingShelfEnabled: true,
++  });
++  const toEntry = (thread: EnvironmentThreadShell): InboxEntry => {
++    const key = threadKeyOf(thread);
++    const lastVisitedAt = input.lastVisitedAt(key, thread);
++    const wokeAt = threadWokeAt(thread, { now: input.now });
++    const woke =
++      wokeAt !== null &&
++      (lastVisitedAt === undefined || Date.parse(lastVisitedAt) < Date.parse(wokeAt));
++    return {
++      key,
++      thread,
++      status: resolveThreadListRowStatus({ ...thread, lastVisitedAt }),
++      unread: hasUnseenCompletion({ ...thread, lastVisitedAt }) || woke,
++    };
++  };
++
++  const needsYou: InboxEntry[] = [];
++  const yourTurn: InboxEntry[] = [];
++  const working: InboxEntry[] = partition.workingThreads.map(toEntry);
++  for (const entry of [...partition.pinnedThreads, ...partition.activeThreads].map(toEntry)) {
++    if (NEEDS_YOU.has(entry.status)) needsYou.push(entry);
++    else if (BUSY.has(entry.status)) working.push(entry);
++    else yourTurn.push(entry);
++  }
++
++  // Oldest first: whoever has waited longest goes next.
++  needsYou.sort(
++    (a, b) =>
++      (NEEDS_YOU_RANK[a.status] ?? 9) - (NEEDS_YOU_RANK[b.status] ?? 9) ||
++      activityMs(a.thread) - activityMs(b.thread),
++  );
++  // New results first (oldest of them first), then the rest by recent activity.
++  yourTurn.sort((a, b) =>
++    a.unread !== b.unread
++      ? a.unread
++        ? -1
++        : 1
++      : a.unread
++        ? activityMs(a.thread) - activityMs(b.thread)
++        : activityMs(b.thread) - activityMs(a.thread),
++  );
++
++  return {
++    needsYou,
++    yourTurn,
++    working,
++    snoozed: partition.snoozedThreads.map(toEntry),
++  };
++}
++
++/** The queue that "send and next" walks: Needs you, then unread results, then the rest. */
++export function inboxQueue(inbox: Inbox): readonly InboxEntry[] {
++  return [...inbox.needsYou, ...inbox.yourTurn];
++}
++
++export function nextInboxKey(inbox: Inbox, currentKey: string): string | null {
++  return inboxQueue(inbox).find((entry) => entry.key !== currentKey)?.key ?? null;
++}
++
++export function matchesInboxFilter(
++  entry: InboxEntry,
++  query: string,
++  projectTitle: string | undefined,
++): boolean {
++  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
++  if (terms.length === 0) return true;
++  const haystack = [entry.thread.title, projectTitle, entry.thread.branch, entry.status]
++    .filter(Boolean)
++    .join(" ")
++    .toLowerCase();
++  return terms.every((term) => haystack.includes(term));
++}
+diff --git a/apps/web/src/components/ui/command.tsx b/apps/web/src/components/ui/command.tsx
+index 614ebcd1e8..fc928a9838 100644
+--- a/apps/web/src/components/ui/command.tsx
++++ b/apps/web/src/components/ui/command.tsx
+@@ -151,13 +151,22 @@ function CommandDialogPopup({
+ }
+ 
+ /** The palette's surface and placement without its dialog: no backdrop, and it takes no focus. */
+-function CommandOverlayPopup({ className, ...props }: React.ComponentProps<"div">) {
++function CommandOverlayPopup({
++  className,
++  surface = "glass",
++  ...props
++}: React.ComponentProps<"div"> & {
++  /** Solid drops the glass for an opaque panel, so a highlighted row reads clearly. */
++  readonly surface?: "glass" | "solid";
++}) {
+   const viewportStyle = useCommandViewportStyle();
+   return (
+     <div className={COMMAND_VIEWPORT_CLASS} style={viewportStyle}>
+       <div
+         className={cn(
+-          DIALOG_SURFACE_CLASS,
++          surface === "solid"
++            ? "rounded-2xl border border-foreground/10 bg-popover shadow-[0_24px_64px_-24px_rgb(0_0_0/0.65)] outline-none"
++            : DIALOG_SURFACE_CLASS,
+           DIALOG_POPUP_LAYOUT_CLASS,
+           COMMAND_POPUP_CLASS,
+           "overflow-hidden",
+diff --git a/apps/web/src/components/vim/ShortcutsHelp.tsx b/apps/web/src/components/vim/ShortcutsHelp.tsx
+new file mode 100644
+index 0000000000..0e6b21fe34
+--- /dev/null
++++ b/apps/web/src/components/vim/ShortcutsHelp.tsx
+@@ -0,0 +1,229 @@
++import { isMacPlatform } from "@t3tools/shared/keybindings";
++import { useGT } from "gt-react";
++import { useEffect, useRef, useState, useSyncExternalStore } from "react";
++
++import { CommandFooter, CommandListHeading, CommandOverlayPopup } from "../ui/command";
++import { Kbd, KbdGroup } from "../ui/kbd";
++import { isActionLogEnabled, setActionLogEnabled } from "../../actionLog";
++import { isComposerVimEnabled, setComposerVimEnabled } from "./composerVim";
++
++let open = false;
++const listeners = new Set<() => void>();
++const subscribe = (listener: () => void) => {
++  listeners.add(listener);
++  return () => listeners.delete(listener);
++};
++
++export function setShortcutsHelpOpen(next: boolean): void {
++  if (open === next) return;
++  open = next;
++  for (const listener of listeners) listener();
++}
++
++export function isShortcutsHelpOpen(): boolean {
++  return open;
++}
++
++interface Shortcut {
++  readonly keys: readonly string[];
++  readonly label: string;
++}
++
++/** `?` in Normal mode: the custom shortcuts, so they are easy to relearn. */
++export function ShortcutsHelp() {
++  const isOpen = useSyncExternalStore(subscribe, isShortcutsHelpOpen, isShortcutsHelpOpen);
++  return isOpen ? <ShortcutsHelpPanel /> : null;
++}
++
++function ShortcutsHelpPanel() {
++  const gt = useGT();
++  const mac = isMacPlatform(navigator.platform);
++  const cmd = mac ? "⌘" : "Ctrl+";
++  const panelRef = useRef<HTMLDivElement>(null);
++  const composerVim = isComposerVimEnabled();
++  const [actionLog, setActionLog] = useState(isActionLogEnabled);
++
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- takes focus while open and hands it back on close
++  useEffect(() => {
++    const previous = document.activeElement as HTMLElement | null;
++    panelRef.current?.focus();
++    return () => previous?.focus?.();
++  }, []);
++
++  const groups: ReadonlyArray<{ readonly title: string; readonly items: readonly Shortcut[] }> = [
++    {
++      title: gt`Anywhere`,
++      items: [
++        { keys: ["⌃Space"], label: gt`Open or close the inbox` },
++        { keys: ["⌃↵"], label: gt`Send and go to the next thread in the inbox queue` },
++        { keys: [`${cmd}↵`], label: gt`While the agent works: queue the message (T3's own)` },
++        { keys: ["?"], label: gt`This help (in Normal mode)` },
++      ],
++    },
++    {
++      title: gt`Thread · Normal mode (a cursor on the replies)`,
++      items: [
++        {
++          keys: ["Esc"],
++          label: composerVim
++            ? gt`From the composer to the cursor (twice: Insert → composer Normal → thread)`
++            : gt`From the composer to the cursor`,
++        },
++        { keys: ["i"], label: gt`Back to the composer (also a)` },
++        { keys: ["Space"], label: gt`Open the inbox` },
++        { keys: ["j", "k"], label: gt`Line down / up; the view scrolls with the cursor` },
++        { keys: ["h", "l"], label: gt`Character left / right` },
++        { keys: ["w", "b", "e"], label: gt`Word forward / back / to its end` },
++        { keys: ["0", "^", "$"], label: gt`Start / first character / end of the line` },
++        { keys: ["{", "}"], label: gt`Previous / next paragraph, item or cell` },
++        { keys: ["gg", "G"], label: gt`Start / end of the thread (G follows the agent)` },
++        { keys: ["⌃U", "⌃D"], label: gt`Previous / next turn; the cursor stays on screen` },
++        { keys: ["⌃E", "⌃Y"], label: gt`Scroll a little without moving the cursor` },
++        { keys: ["]f", "[f"], label: gt`Next / previous file or link` },
++        { keys: ["f"], label: gt`Hints: type the letters to put the cursor on that link` },
++        { keys: ["↵"], label: gt`Open the link or file under the cursor (also gf)` },
++        { keys: ["⇧↵"], label: gt`The link's menu: editor, reveal, copy path` },
++        { keys: ["v", "V"], label: gt`Select by character / by whole paragraphs; o swaps ends` },
++        { keys: ["c"], label: gt`Comment the selection or the paragraph: ↵ saves, ${cmd}↵ sends` },
++        { keys: ["d"], label: gt`Ask to delete the selection or the paragraph` },
++        {
++          keys: ["p"],
++          label: gt`Cursor to the file in the right panel and back (also ⌃W l / ⌃W h)`,
++        },
++        { keys: ["⌃C"], label: gt`Stop the agent` },
++        { keys: [`${cmd}P`], label: gt`Find any file in the project` },
++      ],
++    },
++    ...(composerVim
++      ? [
++          {
++            title: gt`Composer · vim (vim-prose)`,
++            items: [
++              { keys: ["Esc"], label: gt`Insert → Normal (block cursor)` },
++              { keys: ["↵"], label: gt`Send, also in Normal` },
++              {
++                keys: ["h", "l", "j", "k"],
++                label: gt`Move; j/k by visual line, also in wrapped text`,
++              },
++              { keys: ["w", "b"], label: gt`Word forward / back` },
++              { keys: ["0", "^", "$"], label: gt`Start / first character / end of line` },
++              { keys: ["gg", "G"], label: gt`Start / end of the prompt` },
++              { keys: ["f", "t"], label: gt`To / before a character (also F T)` },
++              {
++                keys: ["i", "a", "I", "A"],
++                label: gt`Insert before / after / line start / line end`,
++              },
++              { keys: ["o", "O"], label: gt`New line below / above` },
++              { keys: ["d", "c", "y"], label: gt`Delete / change / copy + motion (dw, ciw, y$)` },
++              { keys: ["dd", "cc", "yy"], label: gt`Whole line (also D C Y)` },
++              { keys: ["x", "r", "J"], label: gt`Delete char / replace char / join lines` },
++              { keys: ["p", "P"], label: gt`Paste after / before (system clipboard)` },
++              { keys: ["u", "⌃R"], label: gt`Undo / redo` },
++              { keys: ["v", "V"], label: gt`Visual select by character / line` },
++              { keys: ["."], label: gt`Repeat last change; counts work (3w, 2dd)` },
++              { keys: ["/", "n", "N"], label: gt`Search in the prompt` },
++            ],
++          },
++        ]
++      : []),
++    {
++      title: gt`Inbox · Normal mode`,
++      items: [
++        { keys: ["j", "k"], label: gt`Move (also ↓ ↑ and ⌃N ⌃P)` },
++        { keys: ["gg", "G"], label: gt`First / last` },
++        { keys: ["↵"], label: gt`Open thread` },
++        { keys: ["l"], label: gt`Thread actions (also →)` },
++        { keys: ["h"], label: gt`Close (also ←, Space and Esc)` },
++        { keys: ["/"], label: gt`Filter; Esc returns to Normal` },
++        { keys: [`${cmd}N`], label: gt`New thread: pick a project` },
++        { keys: [`${cmd}⇧N`], label: gt`New thread in the selected thread's project` },
++        { keys: ["Tab"], label: gt`Show or hide Working and Snoozed` },
++      ],
++    },
++    {
++      title: gt`Menus (actions, right-click)`,
++      items: [
++        { keys: ["j", "k"], label: gt`Move (also ↓ ↑)` },
++        { keys: ["l"], label: gt`Open submenu (also →)` },
++        { keys: ["h"], label: gt`Back out of a submenu, or close (also ← and Esc)` },
++        { keys: ["↵"], label: gt`Choose` },
++      ],
++    },
++  ];
++
++  const close = () => setShortcutsHelpOpen(false);
++  return (
++    <div
++      className="fixed inset-0 z-[140] bg-black/20 [-webkit-app-region:no-drag]"
++      onPointerDown={(event) => {
++        if (event.target === event.currentTarget) close();
++      }}
++    >
++      <CommandOverlayPopup
++        ref={panelRef}
++        tabIndex={-1}
++        role="dialog"
++        aria-modal="true"
++        aria-label={gt`Keyboard shortcuts`}
++        surface="solid"
++        className="max-h-[min(85vh,760px)]"
++        onKeyDown={(event) => {
++          if (event.key === "Escape" || event.key === "?" || event.key === "q") {
++            event.preventDefault();
++            event.stopPropagation();
++            close();
++          } else if (event.key === "L" && !event.metaKey && !event.ctrlKey && !event.altKey) {
++            event.preventDefault();
++            setActionLogEnabled(!actionLog);
++            setActionLog(!actionLog);
++          } else if (event.key === "t" && !event.metaKey && !event.ctrlKey && !event.altKey) {
++            event.preventDefault();
++            // The composer's extensions are built once, so the switch applies on reload.
++            setComposerVimEnabled(!composerVim);
++            window.location.reload();
++          }
++        }}
++      >
++        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-2">
++          {groups.map((group) => (
++            <div key={group.title} className="mb-2">
++              <CommandListHeading>{group.title}</CommandListHeading>
++              {group.items.map((item) => (
++                <div
++                  key={item.label}
++                  className="flex items-center gap-3 rounded-md px-2 py-1.5 text-sm"
++                >
++                  <KbdGroup className="w-24 shrink-0">
++                    {item.keys.map((key) => (
++                      <Kbd key={key}>{key}</Kbd>
++                    ))}
++                  </KbdGroup>
++                  <span className="min-w-0 flex-1">{item.label}</span>
++                </div>
++              ))}
++            </div>
++          ))}
++        </div>
++        <CommandFooter>
++          <KbdGroup>
++            <Kbd>?</Kbd>
++            <Kbd>Esc</Kbd>
++            <span>{gt`Close`}</span>
++          </KbdGroup>
++          <KbdGroup>
++            <Kbd>t</Kbd>
++            <span>
++              {composerVim
++                ? gt`Turn composer vim off (reloads)`
++                : gt`Turn composer vim on (reloads)`}
++            </span>
++          </KbdGroup>
++          <KbdGroup>
++            <Kbd>L</Kbd>
++            <span>{actionLog ? gt`Action log on: turn off` : gt`Action log off: turn on`}</span>
++          </KbdGroup>
++        </CommandFooter>
++      </CommandOverlayPopup>
++    </div>
++  );
++}
+diff --git a/apps/web/src/components/vim/ThreadNormalMode.tsx b/apps/web/src/components/vim/ThreadNormalMode.tsx
+new file mode 100644
+index 0000000000..432e9e827a
+--- /dev/null
++++ b/apps/web/src/components/vim/ThreadNormalMode.tsx
+@@ -0,0 +1,108 @@
++import { useEffect } from "react";
++
++import { isCommandPaletteOpen } from "../../commandPaletteBus";
++import { registerCommands } from "../../shortcuts/dispatcher";
++import {
++  ESCAPE_LAYER_SELECTOR,
++  eventPathContainsSelector,
++  TYPE_TO_FOCUS_EDITABLE_SELECTOR,
++} from "../chat/composerFocusRedirect";
++import {
++  enterAnnotateMode,
++  handleAnnotateKey,
++  isAnnotateModeActive,
++} from "../annotate/AnnotateMode";
++import { composerVimMode } from "./composerVim";
++import { setShortcutsHelpOpen } from "./ShortcutsHelp";
++import { isInboxOpen, openInbox, readThreadVimNavigation } from "./threadNavigation";
++
++const LINE_STEP_PX = 64;
++const CHORD_TIMEOUT_MS = 800;
++const COMPOSER_SELECTOR = '[data-testid="composer-editor"]';
++/** Keys that start the thread cursor and then act in it. */
++const CURSOR_KEYS = new Set([..."jkhlwbeG0^$gfvV{}[]", "Enter", "ArrowDown", "ArrowUp"]);
++// Space keeps activating a focused control; everywhere else it opens the inbox.
++const SPACE_ACTIVATES_SELECTOR =
++  'button,a[href],summary,[role="button"],[role="checkbox"],[role="switch"],[role="tab"],[role="menuitem"],[role="option"],[role="radio"]';
++
++function take(event: KeyboardEvent) {
++  event.preventDefault();
++  event.stopImmediatePropagation();
++}
++
++/**
++ * Vim-style Normal mode for the open thread. Insert is the composer; Esc leaves it for the
++ * thread cursor (AnnotateMode), which then owns the keys. Outside both — focus on nothing in
++ * particular — a cursor key starts the cursor and acts, so these letters win over type-to-focus.
++ */
++export function ThreadNormalMode() {
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- installs the app-wide Normal mode keys
++  useEffect(() => {
++    let pendingG = 0;
++    return registerCommands(
++      {},
++      {
++        capture: true,
++        onKeyDown: (event) => {
++          if (event.isComposing || event.keyCode === 229) return false;
++          if (event.metaKey || event.ctrlKey || event.altKey) return false;
++          if (isInboxOpen() || isCommandPaletteOpen()) return false;
++          const doc = event.view?.document ?? document;
++          // Menus, dialogs and popovers keep their own keys, Esc included.
++          if (doc.querySelector(ESCAPE_LAYER_SELECTOR)) return false;
++          const navigation = readThreadVimNavigation();
++          if (navigation === null) return false;
++
++          if (eventPathContainsSelector(event, TYPE_TO_FOCUS_EDITABLE_SELECTOR)) {
++            // Esc in the composer: with vim on, Insert → composer Normal is vim-prose's;
++            // from composer Normal (or with vim off) Esc leaves the composer.
++            if (event.key !== "Escape" || !eventPathContainsSelector(event, COMPOSER_SELECTOR))
++              return false;
++            const vimMode = composerVimMode(event.target instanceof Element ? event.target : null);
++            if (vimMode !== null && vimMode !== "normal") return false;
++            take(event);
++            (doc.activeElement as HTMLElement | null)?.blur();
++            enterAnnotateMode("thread");
++            return true;
++          }
++
++          if (isAnnotateModeActive()) return false;
++          const key = event.key;
++          const chordG = pendingG > 0 && event.timeStamp - pendingG < CHORD_TIMEOUT_MS;
++          pendingG = 0;
++          if (CURSOR_KEYS.has(key) && !eventPathContainsSelector(event, SPACE_ACTIVATES_SELECTOR)) {
++            if (enterAnnotateMode("thread")) return handleAnnotateKey(event);
++            // No reply to put the cursor on yet: plain scrolling.
++            if (key === "j" || key === "k") {
++              if (!navigation.scrollBy(key === "j" ? LINE_STEP_PX : -LINE_STEP_PX)) return false;
++            } else if (key === "G") {
++              if (event.repeat || !navigation.boundary("End")) return false;
++            } else if (key === "g") {
++              if (event.repeat) return false;
++              if (chordG) navigation.boundary("Home");
++              else pendingG = event.timeStamp;
++            } else {
++              return false;
++            }
++          } else if (key === "i" || key === "a") {
++            navigation.focusComposer();
++          } else if (key === " ") {
++            if (event.repeat || eventPathContainsSelector(event, SPACE_ACTIVATES_SELECTOR))
++              return false;
++            if (!openInbox()) return false;
++          } else if (key === "p") {
++            // The right panel's file, with the same cursor.
++            if (event.repeat || !enterAnnotateMode("panel")) return false;
++          } else if (key === "?") {
++            setShortcutsHelpOpen(true);
++          } else {
++            return false;
++          }
++          take(event);
++          return true;
++        },
++      },
++    );
++  }, []);
++  return null;
++}
+diff --git a/apps/web/src/components/vim/composerVim.browser.test.tsx b/apps/web/src/components/vim/composerVim.browser.test.tsx
+new file mode 100644
+index 0000000000..d262085dac
+--- /dev/null
++++ b/apps/web/src/components/vim/composerVim.browser.test.tsx
+@@ -0,0 +1,95 @@
++import type { Editor } from "@tiptap/core";
++import { serializeEditorDoc } from "@t3tools/client-runtime/composer-editor/rich-text-doc";
++import { createRef, useState } from "react";
++import { expect, it, vi } from "vite-plus/test";
++import { userEvent } from "vite-plus/test/browser";
++
++import "~/index.css";
++import { act, render } from "../../../test/render";
++import {
++  ComposerPromptEditorTiptap as ComposerPromptEditor,
++  type ComposerPromptEditorHandle,
++} from "../ComposerPromptEditorTiptap";
++
++function Composer({ value }: { value: string }) {
++  const [prompt, setPrompt] = useState({ value, cursor: value.length });
++  return (
++    <ComposerPromptEditor
++      editorRef={createRef<ComposerPromptEditorHandle>()}
++      value={prompt.value}
++      cursor={prompt.cursor}
++      richTextEnabled
++      contextRecords={new Map()}
++      skills={[]}
++      disabled={false}
++      placeholder=""
++      onChange={(...args) => setPrompt({ value: args[0], cursor: args[1] })}
++      onPaste={() => {}}
++      onCommandKeyDown={() => false}
++    />
++  );
++}
++
++async function mount(value: string) {
++  const screen = await render(<Composer value={value} />);
++  const el = screen.container.querySelector<HTMLElement & { editor: Editor }>(".tiptap")!;
++  const editor = el.editor;
++  await act(async () => editor.commands.focus("end"));
++  return { screen, editor, el };
++}
++const text = (e: Editor) => serializeEditorDoc(e.state.doc).value;
++
++it("moves, deletes and undoes in Normal and returns to Insert", async () => {
++  const { editor, el } = await mount("hello brave world");
++  expect(el.getAttribute("data-vim-mode")).toBe("insert");
++  await userEvent.keyboard("{Escape}");
++  expect(el.getAttribute("data-vim-mode")).toBe("normal");
++  await userEvent.keyboard("0dw");
++  expect(text(editor)).toBe("brave world");
++  await userEvent.keyboard("$x");
++  expect(text(editor)).toBe("brave worl");
++  await userEvent.keyboard("u");
++  expect(text(editor)).toBe("brave world");
++  await userEvent.keyboard("A!");
++  expect(el.getAttribute("data-vim-mode")).toBe("insert");
++  expect(text(editor)).toBe("brave world!");
++});
++
++it("keeps vim motions working around a mention chip", async () => {
++  const { editor, el } = await mount("see @AGENTS.md now please");
++  // Mounting a chip blurs and refocuses the editor once; an Esc during that is lost. Esc in
++  // Normal is a no-op, so retry until it lands.
++  await vi.waitFor(async () => {
++    await userEvent.keyboard("{Escape}");
++    expect(el.getAttribute("data-vim-mode")).toBe("normal");
++  });
++  // The chip reads as a gap: w steps over it.
++  await userEvent.keyboard("0w");
++  expect(editor.state.selection.from).toBe(7);
++  await userEvent.keyboard("dw");
++  expect(text(editor)).toBe("see @AGENTS.md please");
++  await userEvent.keyboard("u$x");
++  expect(text(editor)).toBe("see @AGENTS.md now pleas");
++  expect(el.getAttribute("data-vim-mode")).toBe("normal");
++});
++
++it("moves j/k by visual line through a wrapped paragraph", async () => {
++  const long = Array.from({ length: 60 }, (_, index) => `word${index}`).join(" ");
++  const { editor, el } = await mount(long);
++  el.style.width = "240px";
++  await vi.waitFor(async () => {
++    await userEvent.keyboard("{Escape}");
++    expect(el.getAttribute("data-vim-mode")).toBe("normal");
++  });
++  await userEvent.keyboard("gg0");
++  const top = editor.view.coordsAtPos(editor.state.selection.head).top;
++  await userEvent.keyboard("j");
++  const head = editor.state.selection.head;
++  // Still in the one paragraph, one line down, near the left edge.
++  expect(head).toBeGreaterThan(1);
++  expect(head).toBeLessThan(long.length);
++  expect(editor.view.coordsAtPos(head).top).toBeGreaterThan(top);
++  await userEvent.keyboard("k");
++  expect(editor.view.coordsAtPos(editor.state.selection.head).top).toBe(top);
++  expect(text(editor)).toBe(long);
++});
+diff --git a/apps/web/src/components/vim/composerVim.ts b/apps/web/src/components/vim/composerVim.ts
+new file mode 100644
+index 0000000000..fbca117f82
+--- /dev/null
++++ b/apps/web/src/components/vim/composerVim.ts
+@@ -0,0 +1,141 @@
++import type { Editor } from "@tiptap/core";
++import { Plugin, TextSelection } from "@tiptap/pm/state";
++import type { EditorView } from "@tiptap/pm/view";
++import * as Schema from "effect/Schema";
++import { getVimStateFromEditorState } from "vim-prose";
++import { VimMode } from "vim-prose/tiptap";
++
++import { readLocalStorageValue, writeLocalStorageValue } from "../../hooks/useLocalStorage";
++
++const COMPOSER_VIM_STORAGE_KEY = "t3code:vim:composer";
++
++/** Read once when the composer's extensions are built; a change applies on reload. */
++export function isComposerVimEnabled(): boolean {
++  return readLocalStorageValue(COMPOSER_VIM_STORAGE_KEY, true, Schema.Boolean);
++}
++
++export function setComposerVimEnabled(enabled: boolean): void {
++  writeLocalStorageValue(COMPOSER_VIM_STORAGE_KEY, enabled, true, Schema.Boolean);
++}
++
++/** vim-prose keeps its mode in a mutable plugin state; a no-op transaction redraws the cursor. */
++function enterInsertMode(editor: Editor): void {
++  const vim = getVimStateFromEditorState(editor.state);
++  if (!vim || vim.mode === "insert") return;
++  vim.mode = "insert";
++  vim.visualAnchor = null;
++  vim.visualHead = null;
++  editor.view.dispatch(editor.state.tr.setMeta("addToHistory", false));
++}
++
++/** The pixel column `j`/`k` aim for, kept across short lines as vim keeps its column. */
++let lineGoalX: number | null = null;
++
++/** The normal-mode cursor sits on a character, never after a line's last one. */
++function onCharacter(view: EditorView, pos: number): number {
++  const $pos = view.state.doc.resolve(pos);
++  return $pos.parent.isTextblock &&
++    $pos.parentOffset > 0 &&
++    $pos.parentOffset === $pos.parent.content.size
++    ? pos - 1
++    : pos;
++}
++
++/**
++ * vim-prose's j/k step between paragraphs, so a long wrapped prompt skips whole screens of text.
++ * These move by visual line, as gj/gk do, and fall back to vim-prose for counts, operators (dj)
++ * and visual-line mode.
++ */
++function visualLineMotion(): Plugin {
++  return new Plugin({
++    props: {
++      handleKeyDown(view, event) {
++        const down = event.key === "j" || event.key === "ArrowDown";
++        const up = event.key === "k" || event.key === "ArrowUp";
++        if (!down && !up) {
++          lineGoalX = null;
++          return false;
++        }
++        if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return false;
++        const vim = getVimStateFromEditorState(view.state);
++        if (
++          !vim ||
++          (vim.mode !== "normal" && vim.mode !== "visual") ||
++          vim.count !== null ||
++          vim.operator !== null ||
++          vim.findPending ||
++          vim.ggPending ||
++          vim.markPending ||
++          vim.gotoMarkPending ||
++          vim.searchActive ||
++          vim.replacePendingCount !== null ||
++          vim.zzPending ||
++          vim.shiftLeftPending ||
++          vim.shiftRightPending
++        )
++          return false;
++        const visual = vim.mode === "visual" && vim.visualAnchor !== null;
++        const head = visual && vim.visualHead !== null ? vim.visualHead : view.state.selection.head;
++        const from = view.coordsAtPos(head);
++        const goal = lineGoalX ?? from.left + 1;
++        const half = Math.max((from.bottom - from.top) / 2, 4);
++        const hit = view.posAtCoords({
++          left: goal,
++          top: down ? from.bottom + half : from.top - half,
++        });
++        if (!hit) return false;
++        const pos = onCharacter(view, hit.pos);
++        const to = view.coordsAtPos(pos);
++        // Already on the first or last line: nothing to do.
++        if (down ? to.top < from.bottom - 1 : to.bottom > from.top + 1) return true;
++        lineGoalX = goal;
++        const tr = view.state.tr;
++        if (visual) {
++          const anchor = vim.visualAnchor!;
++          const size = tr.doc.content.size;
++          const [selFrom, selTo] =
++            pos >= anchor ? [anchor, Math.min(pos + 1, size)] : [pos, Math.min(anchor + 1, size)];
++          vim.visualHead = pos;
++          tr.setSelection(TextSelection.create(tr.doc, selFrom, selTo));
++        } else {
++          tr.setSelection(TextSelection.create(tr.doc, pos));
++        }
++        view.dispatch(tr.scrollIntoView());
++        return true;
++      },
++    },
++  });
++}
++
++/**
++ * vim-prose in the composer. It starts in Insert and returns to Insert whenever focus leaves the
++ * composer, so coming back (opening a thread, `i` from Normal mode, a click) always types first.
++ * Esc goes Insert → composer Normal; a second Esc leaves the composer (ThreadNormalMode).
++ * In Normal, Enter is not consumed by vim-prose, so it still sends.
++ */
++export const ComposerVimExtension = VimMode.extend({
++  name: "composerVim",
++  addProseMirrorPlugins() {
++    // First, so it sees j/k before vim-prose's own handler.
++    const inherited = (this as { parent?: () => Plugin[] }).parent?.() ?? [];
++    return [visualLineMotion(), ...inherited];
++  },
++  onCreate() {
++    enterInsertMode(this.editor);
++  },
++  onBlur({ event }: { event: FocusEvent }) {
++    // Back to Insert once focus has really left. The editor blurs and refocuses itself at times
++    // (chips re-rendering): that blur names the editor as where focus goes, so it is ignored.
++    const editor = this.editor;
++    const to = event.relatedTarget;
++    if (to instanceof Node && editor.view.dom.contains(to)) return;
++    window.setTimeout(() => {
++      if (!editor.isDestroyed && !editor.view.hasFocus()) enterInsertMode(editor);
++    }, 0);
++  },
++});
++
++/** The composer's vim mode, read from the attribute vim-prose sets on the editor. */
++export function composerVimMode(element: Element | null): string | null {
++  return element?.closest("[data-vim-mode]")?.getAttribute("data-vim-mode") ?? null;
++}
+diff --git a/apps/web/src/components/vim/linkHints.browser.test.tsx b/apps/web/src/components/vim/linkHints.browser.test.tsx
+new file mode 100644
+index 0000000000..31b6f6534a
+--- /dev/null
++++ b/apps/web/src/components/vim/linkHints.browser.test.tsx
+@@ -0,0 +1,72 @@
++import { expect, it, onTestFinished } from "vite-plus/test";
++import { userEvent } from "vite-plus/test/browser";
++
++import { render } from "../../../test/render";
++import "../../index.css";
++import { enterLinkHints, exitLinkHints, hintLabels, isLinkHintsActive } from "./linkHints";
++
++it("labels grow only when the alphabet runs out and never prefix each other", () => {
++  expect(hintLabels(3, "ab")).toEqual(["aa", "ab", "ba"]);
++  expect(hintLabels(2, "ab")).toEqual(["a", "b"]);
++  expect(hintLabels(0)).toEqual([]);
++});
++
++it("typing a hint clicks the link; Shift on the last letter opens its menu", async () => {
++  const opened: string[] = [];
++  const screen = await render(
++    <div data-assistant-citation-viewport="" style={{ height: 300, overflow: "auto" }}>
++      <p>
++        See{" "}
++        <a
++          href="/a.ts"
++          className="chat-markdown-file-link"
++          onClick={(event) => {
++            event.preventDefault();
++            opened.push("a.ts");
++          }}
++        >
++          a.ts
++        </a>{" "}
++        and{" "}
++        <a
++          href="/b.ts"
++          onClick={(event) => {
++            event.preventDefault();
++            opened.push("b.ts");
++          }}
++          onContextMenu={(event) => {
++            event.preventDefault();
++            opened.push("menu b.ts");
++          }}
++        >
++          b.ts
++        </a>
++      </p>
++      <div style={{ height: 2000 }} />
++      <a href="/hidden">below the fold</a>
++    </div>,
++  );
++  onTestFinished(() => {
++    exitLinkHints();
++    screen.unmount();
++  });
++
++  expect(enterLinkHints()).toBe(true);
++  const badges = [...document.querySelectorAll("[data-link-hints] span")].map(
++    (badge) => badge.textContent,
++  );
++  expect(badges).toEqual(["a", "s"]);
++
++  await userEvent.keyboard("a");
++  expect(opened).toEqual(["a.ts"]);
++  expect(isLinkHintsActive()).toBe(false);
++
++  expect(enterLinkHints()).toBe(true);
++  await userEvent.keyboard("{Shift>}S{/Shift}");
++  expect(opened).toEqual(["a.ts", "menu b.ts"]);
++
++  expect(enterLinkHints()).toBe(true);
++  await userEvent.keyboard("{Escape}");
++  expect(isLinkHintsActive()).toBe(false);
++  expect(document.querySelector("[data-link-hints]")).toBeNull();
++});
+diff --git a/apps/web/src/components/vim/linkHints.ts b/apps/web/src/components/vim/linkHints.ts
+new file mode 100644
+index 0000000000..d5679d4186
+--- /dev/null
++++ b/apps/web/src/components/vim/linkHints.ts
+@@ -0,0 +1,195 @@
++import { registerCommands } from "../../shortcuts/dispatcher";
++import { readFileAnnotateTarget } from "../annotate/annotateTargets";
++
++/** Links, file chips and chips in user messages: what a click opens. */
++export const HINTABLE_SELECTOR =
++  'a[href], .chat-markdown-file-link, button[data-markdown-copy], [role="button"][data-markdown-copy]';
++const HINT_ALPHABET = "asdfjklghqwertyuiopzxcvbnm";
++const HINT_LAYER_ATTRIBUTE = "data-link-hints";
++
++interface Hint {
++  readonly label: string;
++  readonly element: HTMLElement;
++  readonly badge: HTMLElement;
++}
++
++let hints: Hint[] = [];
++let typed = "";
++let layer: HTMLElement | null = null;
++let releaseKeys: (() => void) | null = null;
++let onPick: ((element: HTMLElement, shift: boolean) => void) | null = null;
++
++/** Labels as short as the count allows, all the same length so none is a prefix of another. */
++export function hintLabels(count: number, alphabet = HINT_ALPHABET): string[] {
++  if (count <= 0) return [];
++  let length = 1;
++  while (alphabet.length ** length < count) length += 1;
++  const labels: string[] = [];
++  for (let index = 0; labels.length < count; index += 1) {
++    let label = "";
++    let rest = index;
++    for (let position = 0; position < length; position += 1) {
++      label = alphabet[rest % alphabet.length] + label;
++      rest = Math.floor(rest / alphabet.length);
++    }
++    labels.push(label);
++  }
++  return labels;
++}
++
++function threadViewport(): HTMLElement | null {
++  return (
++    [...document.querySelectorAll<HTMLElement>("[data-assistant-citation-viewport]")].find(
++      (viewport) => !viewport.closest("[data-side-chat-pane]"),
++    ) ?? null
++  );
++}
++
++function visibleRect(element: HTMLElement, clip: DOMRect): DOMRect | null {
++  for (const rect of element.getClientRects()) {
++    if (rect.width === 0 || rect.height === 0) continue;
++    if (rect.bottom <= clip.top || rect.top >= clip.bottom) continue;
++    if (rect.right <= clip.left || rect.left >= clip.right) continue;
++    return rect;
++  }
++  return null;
++}
++
++/** Visible links under `roots` (default: the open thread and the right panel's file). */
++export function collectHintTargets(
++  roots: readonly Element[] = [threadViewport(), readFileAnnotateTarget()?.root ?? null].filter(
++    (root): root is HTMLElement => root !== null,
++  ),
++): Array<{ element: HTMLElement; rect: DOMRect }> {
++  const targets: Array<{ element: HTMLElement; rect: DOMRect }> = [];
++  const windowRect = new DOMRect(0, 0, window.innerWidth, window.innerHeight);
++  for (const root of roots) {
++    const rootRect = root.getBoundingClientRect();
++    const clip = new DOMRect(
++      Math.max(rootRect.left, windowRect.left),
++      Math.max(rootRect.top, windowRect.top),
++      Math.min(rootRect.right, windowRect.right) - Math.max(rootRect.left, windowRect.left),
++      Math.min(rootRect.bottom, windowRect.bottom) - Math.max(rootRect.top, windowRect.top),
++    );
++    for (const element of root.querySelectorAll<HTMLElement>(HINTABLE_SELECTOR)) {
++      // A chip rendered inside a link is the same target.
++      if (element.parentElement?.closest(HINTABLE_SELECTOR)) continue;
++      if (element.closest("[inert],[aria-hidden='true']")) continue;
++      const rect = visibleRect(element, clip);
++      if (rect) targets.push({ element, rect });
++    }
++  }
++  return targets;
++}
++
++export function isLinkHintsActive(): boolean {
++  return releaseKeys !== null;
++}
++
++/**
++ * A letter label on each visible link. Typing one picks it: by default a click, or `pick` (the
++ * Normal-mode cursor moves there). Shift on the last letter tells `pick` to open the menu.
++ */
++export function enterLinkHints(
++  options: {
++    readonly roots?: readonly Element[];
++    readonly pick?: (element: HTMLElement, shift: boolean) => void;
++  } = {},
++): boolean {
++  exitLinkHints();
++  const targets = collectHintTargets(options.roots);
++  if (targets.length === 0) return false;
++  (document.activeElement as HTMLElement | null)?.blur?.();
++  layer = document.createElement("div");
++  layer.setAttribute(HINT_LAYER_ATTRIBUTE, "");
++  layer.className = "pointer-events-none fixed inset-0 z-[150]";
++  const labels = hintLabels(targets.length);
++  hints = targets.map(({ element, rect }, index) => {
++    const label = labels[index] ?? "";
++    const badge = document.createElement("span");
++    badge.className =
++      "absolute rounded-[4px] border border-black/20 bg-warning px-1 font-mono text-[11px] leading-4 font-semibold text-black uppercase shadow-sm";
++    badge.style.left = `${Math.max(0, rect.left - 4)}px`;
++    badge.style.top = `${Math.max(0, rect.top - 8)}px`;
++    badge.textContent = label;
++    layer?.append(badge);
++    return { label, element, badge };
++  });
++  document.body.append(layer);
++  typed = "";
++  onPick = options.pick ?? null;
++  releaseKeys = registerCommands({}, { capture: true, onKeyDown: handleKey });
++  window.addEventListener("scroll", exitLinkHints, true);
++  window.addEventListener("resize", exitLinkHints);
++  window.addEventListener("pointerdown", exitLinkHints, true);
++  return true;
++}
++
++export function exitLinkHints(): void {
++  releaseKeys?.();
++  releaseKeys = null;
++  window.removeEventListener("scroll", exitLinkHints, true);
++  window.removeEventListener("resize", exitLinkHints);
++  window.removeEventListener("pointerdown", exitLinkHints, true);
++  layer?.remove();
++  layer = null;
++  hints = [];
++  typed = "";
++  onPick = null;
++}
++
++/** Opens a link as a click does, or its context menu (editor, reveal, copy…). */
++export function openLink(element: HTMLElement, menu: boolean): void {
++  if (!menu) {
++    element.click();
++    return;
++  }
++  const rect = element.getBoundingClientRect();
++  element.dispatchEvent(
++    new MouseEvent("contextmenu", {
++      bubbles: true,
++      cancelable: true,
++      button: 2,
++      clientX: rect.left + Math.min(rect.width / 2, 12),
++      clientY: rect.bottom,
++    }),
++  );
++}
++
++function handleKey(event: KeyboardEvent): boolean {
++  if (event.isComposing) return false;
++  event.preventDefault();
++  event.stopImmediatePropagation();
++  if (event.key === "Escape") {
++    exitLinkHints();
++    return true;
++  }
++  if (event.key === "Backspace") {
++    typed = typed.slice(0, -1);
++  } else if (event.key.length === 1 && !event.metaKey && !event.ctrlKey && !event.altKey) {
++    typed += event.key.toLowerCase();
++  } else {
++    return true;
++  }
++  const matches = hints.filter((hint) => hint.label.startsWith(typed));
++  if (matches.length === 0) {
++    exitLinkHints();
++    return true;
++  }
++  const [only] = matches;
++  if (only && matches.length === 1 && only.label === typed) {
++    // Shift on the last letter opens the link's menu (editor, reveal, copy…) instead.
++    const shift = event.shiftKey;
++    const pick = onPick;
++    exitLinkHints();
++    if (pick) pick(only.element, shift);
++    else openLink(only.element, shift);
++    return true;
++  }
++  for (const hint of hints) {
++    const match = hint.label.startsWith(typed);
++    hint.badge.style.display = match ? "" : "none";
++    hint.badge.style.opacity = match ? "1" : "0";
++  }
++  return true;
++}
+diff --git a/apps/web/src/components/vim/threadNavigation.ts b/apps/web/src/components/vim/threadNavigation.ts
+new file mode 100644
+index 0000000000..5ad65436eb
+--- /dev/null
++++ b/apps/web/src/components/vim/threadNavigation.ts
+@@ -0,0 +1,47 @@
++/** What the main chat view lends to Normal mode: scroll its timeline and enter the composer. */
++export interface ThreadVimNavigation {
++  /** False when the timeline is not mounted. */
++  readonly scrollBy: (delta: number) => boolean;
++  /** Same path as Home/End: End resumes following the agent. */
++  readonly boundary: (key: "Home" | "End") => boolean;
++  readonly focusComposer: () => void;
++}
++
++let registered: ThreadVimNavigation | null = null;
++
++export function registerThreadVimNavigation(navigation: ThreadVimNavigation): () => void {
++  registered = navigation;
++  return () => {
++    if (registered === navigation) registered = null;
++  };
++}
++
++export function readThreadVimNavigation(): ThreadVimNavigation | null {
++  return registered;
++}
++
++let inboxOpen = false;
++
++/** The inbox owns the keyboard while it is open. */
++export function setInboxOpen(open: boolean): void {
++  inboxOpen = open;
++}
++
++export function isInboxOpen(): boolean {
++  return inboxOpen;
++}
++
++let inboxOpener: (() => void) | null = null;
++
++export function registerInboxOpener(open: () => void): () => void {
++  inboxOpener = open;
++  return () => {
++    if (inboxOpener === open) inboxOpener = null;
++  };
++}
++
++export function openInbox(): boolean {
++  if (inboxOpener === null) return false;
++  inboxOpener();
++  return true;
++}
+diff --git a/apps/web/src/contextMenuFallback.ts b/apps/web/src/contextMenuFallback.ts
+index d2a11d3d85..381717b4d4 100644
+--- a/apps/web/src/contextMenuFallback.ts
++++ b/apps/web/src/contextMenuFallback.ts
+@@ -6,6 +6,13 @@ import { focusedThreadPopout } from "./threadPopoutStore";
+ 
+ const SVG_NS = "http://www.w3.org/2000/svg";
+ 
++const VIM_MENU_KEYS: Partial<Record<string, string>> = {
++  j: "ArrowDown",
++  k: "ArrowUp",
++  l: "ArrowRight",
++  h: "ArrowLeft",
++};
++
+ const ICON_PATHS: Record<string, ReadonlyArray<{ tag: string; attrs: Record<string, string> }>> = {
+   archive: [
+     { tag: "rect", attrs: { width: "20", height: "5", x: "2", y: "3", rx: "1" } },
+@@ -363,7 +370,10 @@ export function showContextMenuFallback<T extends string>(
+       );
+       const index = buttons.indexOf(ownerDocument.activeElement as HTMLButtonElement);
+       let target: HTMLButtonElement | undefined;
+-      switch (event.key) {
++      // Vim keys: j/k move, l opens a submenu, h backs out (and closes the top level).
++      const vimKey = event.shiftKey ? undefined : VIM_MENU_KEYS[event.key];
++      const key = vimKey === "ArrowLeft" && level === 0 ? "Escape" : (vimKey ?? event.key);
++      switch (key) {
+         case "ArrowDown":
+           target = buttons[(index + 1) % buttons.length];
+           break;
+diff --git a/apps/web/src/index.css b/apps/web/src/index.css
+index ae43e5fc34..f29ec7eb6e 100644
+--- a/apps/web/src/index.css
++++ b/apps/web/src/index.css
+@@ -2916,3 +2916,62 @@ code {
+ .messages-timeline-scroll:focus-visible {
+   outline: none;
+ }
++
++/* vim-prose in the composer: theme-aware stand-in for vim-prose/style.css. */
++.vim-mode-normal,
++.vim-mode-visual,
++.vim-mode-visual-line {
++  caret-color: transparent;
++}
++
++.vim-block-cursor,
++.vim-block-cursor-eol {
++  border-radius: 1px;
++  background: color-mix(in srgb, var(--foreground) 75%, transparent);
++  color: var(--background);
++}
++
++/* Out of the composer (thread Normal mode) the block cursor goes quiet. */
++.vim-mode:not(:focus) .vim-block-cursor,
++.vim-mode:not(:focus) .vim-block-cursor-eol {
++  background: transparent;
++  color: inherit;
++}
++
++.vim-visual-selection,
++.vim-visual-selection-line {
++  background: color-mix(in srgb, var(--primary) 30%, transparent);
++}
++
++.vim-mode-visual ::selection,
++.vim-mode-visual-line ::selection {
++  background: transparent;
++}
++
++.vim-search-bar {
++  display: flex;
++  align-items: center;
++  min-height: 28px;
++  padding: 4px 8px;
++  border-top: 1px solid color-mix(in srgb, var(--foreground) 10%, transparent);
++  font-family: var(--font-mono, ui-monospace, monospace);
++  font-size: 13px;
++  color: var(--foreground);
++}
++
++.vim-search-prefix {
++  margin-right: 2px;
++  opacity: 0.6;
++}
++
++.vim-search-input {
++  white-space: pre;
++}
++
++.vim-search-match {
++  background: color-mix(in srgb, var(--warning) 35%, transparent);
++}
++
++.vim-search-match-current {
++  background: color-mix(in srgb, var(--warning) 65%, transparent);
++}
+diff --git a/apps/web/src/main.tsx b/apps/web/src/main.tsx
+index 21a4ca668d..67f06cb0d0 100644
+--- a/apps/web/src/main.tsx
++++ b/apps/web/src/main.tsx
+@@ -8,6 +8,7 @@ import "./index.css";
+ import { trackKeyboardLayout } from "@t3tools/shared/keyboardLayout";
+ import { hasCloudPublicConfig, resolveCloudPublicConfig } from "./cloud/publicConfig";
+ import { isElectron } from "./env";
++import { startActionLog } from "./actionLog";
+ import { startAppServices } from "./appInit";
+ import { AppRoot } from "./AppRoot";
+ import { whenLocaleReady } from "./i18n/runtime";
+@@ -16,6 +17,8 @@ import { chunkLoadState } from "./lib/chunkReloadGuard";
+ const stopTrackingKeyboardLayout = trackKeyboardLayout();
+ import.meta.hot?.dispose(stopTrackingKeyboardLayout);
+ 
++// First, so its listeners see keys before any handler swallows them.
++startActionLog();
+ const router = startAppServices();
+ 
+ const cloudConfig = resolveCloudPublicConfig();
+diff --git a/apps/web/src/threadActionsMenu.ts b/apps/web/src/threadActionsMenu.ts
+new file mode 100644
+index 0000000000..ad3860a992
+--- /dev/null
++++ b/apps/web/src/threadActionsMenu.ts
+@@ -0,0 +1,24 @@
++import type { ContextMenuSource, ScopedThreadRef } from "@t3tools/contracts";
++
++/** Opens the sidebar's full thread menu for any thread, also one with no rendered row. */
++type OpenThreadActionsMenu = (
++  threadRef: ScopedThreadRef,
++  position: { x: number; y: number },
++  source: ContextMenuSource,
++) => void;
++
++let registered: OpenThreadActionsMenu | null = null;
++
++export function registerThreadActionsMenu(open: OpenThreadActionsMenu): () => void {
++  registered = open;
++  return () => {
++    if (registered === open) registered = null;
++  };
++}
++
++/** False when no sidebar is mounted to own the menu and its actions. */
++export function openThreadActionsMenu(...args: Parameters<OpenThreadActionsMenu>): boolean {
++  if (registered === null) return false;
++  registered(...args);
++  return true;
++}
+diff --git a/patches/vim-prose@0.3.1.patch b/patches/vim-prose@0.3.1.patch
+new file mode 100644
+index 0000000000..82d17852cc
+--- /dev/null
++++ b/patches/vim-prose@0.3.1.patch
+@@ -0,0 +1,17 @@
++diff --git a/dist/extensions/vim/keyHandler.js b/dist/extensions/vim/keyHandler.js
++index eed9a48ee3e2f9412c3d10c4e91a47f5f56fbb33..d39754caf64fad696e3cf3f5212c33b0581ba333 100644
++--- a/dist/extensions/vim/keyHandler.js
+++++ b/dist/extensions/vim/keyHandler.js
++@@ -1375,7 +1375,11 @@ export function handleKeyDown(view, event, vimState, commands) {
++         case '$':
++         case 'w':
++         case 'b': {
++-            const targetPos = resolveMotionKey(state, pos, key, count, false);
+++            let targetPos = resolveMotionKey(state, pos, key, count, false);
+++            // Vim's $ rests on the last character, so x/r/~ act on it (operators keep the exclusive end).
+++            if (key === '$' && targetPos !== null && targetPos > motionLineStart(state, targetPos)) {
+++                targetPos -= 1;
+++            }
++             if (targetPos !== null) {
++                 view.dispatch(moveCursor(state, targetPos));
++             }
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 51b95565d4..0ec36b4d26 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -484,6 +484,7 @@ patchedDependencies:
+   react-native-svg@15.16.1: 97176e038999aa0812084a77d377c1608f734b186a50529b6b7abec74eff49d8
+   react-native-webview@14.0.1: 71009983c76818bd5e73d4ca597f76efd04101600c84cd4b4c5d920781c048ae
+   react-native-worklets@0.14.0: 7ba92ea3ea1b302528c1e9a552f14d29525b62983eff8edd9711b6d4913d2bb6
++  vim-prose@0.3.1: 78c0c0936f4ad22a14a6bca01ad297d9cfe3f18ace7776aaaae80e795f97c162
+ 
+ importers:
+ 
+@@ -1541,6 +1542,9 @@ importers:
+       use-sync-external-store:
+         specifier: ^1.6.0
+         version: 1.7.0(react@19.3.0)
++      vim-prose:
++        specifier: 0.3.1
++        version: 0.3.1(patch_hash=78c0c0936f4ad22a14a6bca01ad297d9cfe3f18ace7776aaaae80e795f97c162)(@tiptap/core@3.31.3(@tiptap/pm@3.31.3))(prosemirror-model@1.25.11)(prosemirror-state@1.4.4)(prosemirror-view@1.42.3)
+       zustand:
+         specifier: ^5.0.11
+         version: 5.0.14(@types/react@19.3.0)(react@19.3.0)(use-sync-external-store@1.7.0(react@19.3.0))
+@@ -14857,6 +14861,17 @@ packages:
+   vfile@6.0.3:
+     resolution: {integrity: sha512-KzIbH/9tXat2u30jf+smMwFCsno4wHVdNmzFyL+T/L3UGqqk6JKfVqOFOZEpZSHADH1k40ab6NUIXZq422ov3Q==}
+ 
++  vim-prose@0.3.1:
++    resolution: {integrity: sha512-nT86Mp+Cn8e9mwifvQQaZmz/GZVlBR6+hXHsKTNV730sJy/jVCHE+9R/6yl98BN6ZDR2SSdVwgGBRzDcgyegAQ==}
++    peerDependencies:
++      '@tiptap/core': '>=3'
++      prosemirror-model: '>=1'
++      prosemirror-state: '>=1'
++      prosemirror-view: '>=1'
++    peerDependenciesMeta:
++      '@tiptap/core':
++        optional: true
++
+   vite-plus@1.9.0:
+     resolution: {integrity: sha512-HgGvgE2G2HjnkaFkWPnUSCsBgDkXu0GiD9vKzACG64Wiu9Xoh6P5D34dIepPpTr6XJwnB0inYzz1WNnejUdfpQ==}
+     engines: {node: ^22.18.0 || ^24.11.0 || >=26.0.0}
+@@ -28239,6 +28254,14 @@ snapshots:
+       '@types/unist': 3.0.3
+       vfile-message: 4.0.3
+ 
++  vim-prose@0.3.1(patch_hash=78c0c0936f4ad22a14a6bca01ad297d9cfe3f18ace7776aaaae80e795f97c162)(@tiptap/core@3.31.3(@tiptap/pm@3.31.3))(prosemirror-model@1.25.11)(prosemirror-state@1.4.4)(prosemirror-view@1.42.3):
++    dependencies:
++      prosemirror-model: 1.25.11
++      prosemirror-state: 1.4.4
++      prosemirror-view: 1.42.3
++    optionalDependencies:
++      '@tiptap/core': 3.31.3(@tiptap/pm@3.31.3)
++
+   vite-plus@1.9.0(@astrojs/compiler-rs@0.5.1)(@types/node@24.12.4)(@vitest/browser-playwright@5.1.2)(@vitest/ui@5.1.2)(@volar/typescript@2.4.28(typescript@6.0.3))(esbuild@0.28.2)(jiti@2.7.0)(jsdom@30.1.0(@noble/hashes@1.8.0))(playwright@1.64.1)(terser@5.48.0)(typescript@6.0.3)(yaml@2.9.0):
+     dependencies:
+       '@oxc-project/runtime': 0.161.0
+diff --git a/pnpm-workspace.yaml b/pnpm-workspace.yaml
+index dd2b75462d..dbf2c07af9 100644
+--- a/pnpm-workspace.yaml
++++ b/pnpm-workspace.yaml
+@@ -348,6 +348,7 @@ patchedDependencies:
+   # Its warning pill's window took the status bar, keeping the iPhone Duo's clock in the rail over sheets.
+   nitro-ui-dev@0.6.1: patches/nitro-ui-dev@0.6.1.patch
+   nitro-ui-runtime@0.6.1: patches/nitro-ui-runtime@0.6.1.patch
++  vim-prose@0.3.1: patches/vim-prose@0.3.1.patch
+ 
+ # Unmet peers fail resolution, so a pin outside a dependency's peer range is
+ # caught when the lockfile changes instead of scrolling past as a warning.
