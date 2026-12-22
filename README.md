@@ -9,7 +9,7 @@ Va sobre el commit `7d83e0cad9` de [pingdotgg/t3code](https://github.com/pingdot
 Hace falta `git`, `node` y `pnpm`.
 
 ```bash
-git clone <esta-repo> t3code-inbox
+git clone https://github.com/JavierDeDiegoGuzman/t3code-inbox.git
 ./t3code-inbox/setup.sh            # crea ./t3code con los cambios aplicados
 ```
 
